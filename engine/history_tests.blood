@@ -1,0 +1,112 @@
+namespace s4ts
+
+test "newest entries come first and blanks are skipped" {
+    let h = History {}
+    h.record(Entry { at: 1, text: "first" })
+    h.record(Entry { at: 2, text: " \n\t " })
+    h.record(Entry { at: 3, text: "", original: "um" })
+    h.record(Entry { at: 4, text: "second" })
+    assert h.entries.len() == 2
+    assert h.entries[0].text == "second"
+    assert h.entries[1].text == "first"
+}
+
+test "the log round trips and optional fields may be missing" {
+    let h = std.json.decode<History>(r#"{"entries":[{"at":7,"text":"你好 \"🍋\""}]}"#)?
+    assert h.entries[0].voice == ""
+    let again = std.json.decode<History>(std.json.encode(h))?
+    assert again.entries[0].at == 7
+    assert again.entries[0].text == "你好 \"🍋\""
+    assert std.json.decode<History>("{}")?.entries.is_empty()
+}
+
+test "entries expire by age unless the log is memory-only" {
+    let day: u64 = 86400
+    let now = 100 * day
+    let h = History {}
+    for at in [now - 30 * day, now - 7 * day, now - day, now - day + 1, now + 60] {
+        h.record(Entry { at, text: "note" })
+    }
+    h.prune(now, 0)
+    assert h.entries.len() == 5
+    h.prune(now, 30)
+    assert h.entries.len() == 4
+    h.prune(now, 7)
+    assert h.entries.len() == 3
+    h.prune(now, 1)
+    assert h.entries.len() == 2
+    assert h.entries[0].at == now + 60
+    h.prune(0, std.u64.MAX)
+    assert h.entries.len() == 2
+}
+
+test "search ignores case in every transcript and the voice" {
+    let h = History {}
+    h.record(Entry { at: 1, text: "Un CAFÉ noir", voice: "Eldrin" })
+    h.record(Entry { at: 2, text: "clean", original: "Straße Ünder", spoken: "ΟΔΟΣ" })
+    assert h.search("café")[0].at == 1
+    assert h.search(" ELDRIN ")[0].at == 1
+    assert h.search("üNDER")[0].at == 2
+    assert h.search("οδος")[0].at == 2
+    assert h.search("missing").is_empty()
+    assert h.search("  ").len() == 2
+    assert h.entries.len() == 2
+}
+
+test "remove uses the full log and ignores a bad index" {
+    let h = History {}
+    h.remove(0)
+    for at in 1..=3 { h.record(Entry { at, text: "note" }) }
+    h.remove(3)
+    h.remove(std.u64.MAX)
+    assert h.entries.len() == 3
+    h.remove(1)
+    assert h.entries.len() == 2
+    assert h.entries[0].at == 3
+    assert h.entries[1].at == 1
+}
+
+test "the log keeps at most one hundred entries" {
+    let h = History {}
+    for at in 1..=105 { h.record(Entry { at, text: "note" }) }
+    assert h.entries.len() == 100
+    assert h.entries[0].at == 105
+    assert h.entries[99].at == 6
+}
+
+test "the encoded log stays within half a mebibyte" {
+    let h = History {}
+    let long = std.text.repeat("🍋\n", 13000)
+    for at in 1..=20 { h.record(Entry { at, text: long.clone(), original: long.clone() }) }
+    assert h.entries.len() == 3
+    assert h.entries[0].at == 20
+    assert h.entries[0].text == long
+    assert std.json.encode(h).len() <= 524288
+
+    // One entry that can never fit doesn't push out the others.
+    h.record(Entry { at: 21, text: std.text.repeat("x", 600000) })
+    assert h.entries.len() == 3
+    assert h.entries[0].at == 20
+}
+
+test "a loaded log is bounded when pruned" {
+    let h = History {}
+    for at in 1..=150 { h.entries.push(Entry { at, text: "note" }) }
+    h.entries.push(Entry { at: 151, text: std.text.repeat("x", 600000) })
+    h.prune(151, 0)
+    assert h.entries.len() == 100
+}
+
+test "every entry keeps a number of its own" {
+    let h = History {}
+    for _ in 0..3 { h.record(Entry { at: 5, text: "same" }) }
+    assert h.entries[0].id == 3
+    assert h.entries[1].id == 2
+    assert h.entries[2].id == 1
+    h.remove(1)
+    h.entries.push(Entry { at: 5, text: "same" })
+    h.number()
+    assert h.entries[0].id == 3
+    assert h.entries[1].id == 1
+    assert h.entries[2].id == 4
+}

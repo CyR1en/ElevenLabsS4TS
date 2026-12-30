@@ -1,0 +1,23 @@
+namespace s4ts
+
+test "replace whole words with the longest match, once" {
+    let rules: Vec<Replacement> = [
+        .{ phrase: "sea", replacement: "C" }
+        .{ phrase: "sea plus plus", replacement: "C++" }
+        .{ phrase: "C", replacement: "see" }
+        .{ phrase: "café", replacement: "Coffee" }
+    ]
+    assert prepare(" SEa plus plus, sea and Seattle. CAFÉ! ", rules)? == "C++, C and Seattle. Coffee!"
+    assert prepare("seaweed sea_weed oceansea", rules)? == "seaweed sea_weed oceansea"
+    assert prepare("🍋 café — 你好", rules)? == "🍋 Coffee — 你好"
+}
+
+test "reject blank transcripts and all-deleted content" {
+    assert (try prepare("   ", [])).is_err()
+    assert (try prepare("filler", [.{ phrase: "filler", replacement: "" }])).is_err()
+}
+
+test "never break a UTF-8 boundary on replacements" {
+    let rules: Vec<Replacement> = [.{ phrase: "k", replacement: "unit" }]
+    assert prepare("K + k ≠ K2", rules)? == "unit + unit ≠ K2"
+}

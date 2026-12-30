@@ -1,0 +1,197 @@
+namespace s4ts
+
+// Each input yields one instruction. A job number fences off late callbacks
+// from cancelled recordings, inference, network requests and playback.
+@derive(std.Json)
+pub struct Event {
+    pub kind: str
+    pub job: u64 = 0
+    pub origin: str = "button"
+    pub text: str = ""
+    pub settings: Settings = Settings {}
+    pub access: Access = Access {}
+    // Whether the host still has the sound that a replay asks for.
+    pub audio: bool = false
+    pub now: u64 = 0
+    pub index: u64 = std.u64.MAX
+    pub history: Option<History> = .None
+}
+
+@derive(std.Json)
+pub struct Command {
+    pub action: str
+    pub job: u64 = 0
+    pub origin: str = ""
+    pub text: str = ""
+    pub original: str = ""
+    pub spoken: str = ""
+    pub message: str = ""
+    pub settings: Option<Settings> = .None
+    pub history: Option<History> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Idle, Recording, Closing, Recognizing, Generating, Playing, Delivering, Replaying }
+
+pub struct Session {
+    pub settings: Settings = Settings {}
+    pub phase: Phase = .Idle
+    pub job: u64 = 0
+    priv origin: str = ""
+    priv original: str = ""
+    priv spoken: str = ""
+    priv text: str = ""
+    priv history: History = History {}
+}
+
+priv fn Session.command(s: Session, action: str) -> Command {
+    Command {
+        action: action.clone()
+        job: s.job
+        origin: s.origin.clone()
+        text: s.text.clone()
+        original: s.original.clone()
+        spoken: s.spoken.clone()
+    }
+}
+
+priv fn Session.advance(mut s: Session, phase: Phase, action: str) -> Command {
+    s.phase = phase
+    s.command(action)
+}
+
+priv fn Session.finish(mut s: Session, action: str, message: str) -> Command {
+    let result = s.advance(.Idle, action)
+    result.message = message.clone()
+    s.origin = ""
+    s.original = ""
+    s.text = ""
+    s.spoken = ""
+    result
+}
+
+priv fn Session.deliver(mut s: Session) -> Command {
+    if s.settings.delivery == "none" || s.origin == "typed" {
+        return s.finish("done", "")
+    }
+    // A click in S4TS moves the cursor here. Only a global shortcut can
+    // identify an external target, so other origins copy instead.
+    if s.settings.delivery == "paste" && s.origin == "shortcut" {
+        return s.advance(.Delivering, "paste")
+    }
+    s.advance(.Delivering, "copy")
+}
+
+priv fn Session.generate(mut s: Session) -> Command fails { Invalid } {
+    let limit: u64 = 5000
+    require(std.text.char_count(s.text) <= limit, "Text exceeds the $limit character limit. Split it into shorter parts.")?
+    s.spoken = s.text.clone()
+    s.advance(.Generating, "synthesize")
+}
+
+priv fn Session.start(mut s: Session, e: Event) -> Command fails { Invalid } {
+    if e.kind == "replay" {
+        require(e.audio, "There is no generated audio to replay.")?
+        s.job += 1
+        s.origin = "replay"
+        return s.advance(.Replaying, "play")
+    }
+    let typed = e.kind == "speak"
+    s.settings.check_access(e.access, typed)?
+    s.job += 1
+    if typed {
+        s.origin = "typed"
+        s.text = e.text.trim()
+        require(!s.text.is_empty(), "Enter some text to speak.")?
+        return s.generate()?
+    }
+    if e.kind == "file" {
+        s.origin = "file"
+        return s.advance(.Recognizing, "transcribe")
+    }
+    s.origin = e.origin.clone()
+    s.advance(.Recording, "record")
+}
+
+priv fn Session.transition(mut s: Session, e: Event) -> Command fails { Invalid } {
+    let ignore = Command { action: "ignore" }
+    if e.kind == "preview_history" {
+        // What these settings would keep of a log. The session's own log stays as it is.
+        let log = History {}
+        if e.history is .Some(given) { log = given.clone() }
+        log.prune(e.now, e.settings.history_days)
+        return Command { action: "history", history: .Some(move log) }
+    }
+    if e.kind == "history" || e.kind == "load_history" || e.kind == "delete_history" || e.kind == "clear_history" {
+        if e.kind == "load_history" && e.history is .Some(log) {
+            s.history = log.clone()
+            s.history.number()
+        }
+        if e.kind == "delete_history" { s.history.remove(e.index) }
+        if e.kind == "clear_history" { s.history = History {} }
+        s.history.prune(e.now, s.settings.history_days)
+        let result = History { entries: s.history.search(e.text) }
+        return Command { action: "history", history: .Some(move result) }
+    }
+    if e.kind == "defaults" {
+        return Command { action: "defaults", settings: .Some(Settings {}) }
+    }
+    if s.phase is .Idle {
+        if e.kind == "configure" {
+            e.settings.validate()?
+            s.settings = e.settings.clone()
+            return Command { action: "ready", settings: .Some(s.settings.clone()) }
+        }
+        if e.kind == "press" || e.kind == "toggle" || e.kind == "file" || e.kind == "speak" || e.kind == "replay" {
+            return s.start(e)?
+        }
+        return ignore
+    }
+    if e.kind == "cancel" { return s.finish("cancelled", "") }
+    if s.phase is .Recording {
+        let same = e.origin == s.origin
+        let released = e.kind == "release" && same && s.settings.activation == "hold"
+        let tapped = e.kind == "press" && s.settings.activation == "toggle"
+        if released || tapped || e.kind == "toggle" || e.kind == "stop" {
+            return s.advance(.Closing, "capture")
+        }
+    }
+    if e.job != s.job { return ignore }
+    if e.kind == "failed" { return s.finish("error", e.text) }
+    match s.phase {
+        .Closing if e.kind == "captured" => s.advance(.Recognizing, "transcribe")
+        .Recognizing if e.kind == "transcribed" => {
+            s.original = e.text.trim()
+            s.text = prepare(s.original, s.settings.replacements)?
+            if s.settings.speak { s.generate()? } else { s.deliver() }
+        }
+        .Generating if e.kind == "synthesized" => s.advance(.Playing, "play")
+        .Playing if e.kind == "played" => s.deliver()
+        .Delivering if e.kind == "delivered" => s.finish("done", "")
+        .Replaying if e.kind == "played" => s.finish("replayed", "")
+        _ => ignore
+    }
+}
+
+pub fn Session.send(mut s: Session, e: Event) -> Command {
+    let command = try { s.transition(e)? } catch {
+        Invalid { message } => s.finish("error", message)
+    }
+    // Keep usable transcripts if a later step failed. Cancelled takes are private.
+    let incomplete = command.action == "error" && (!command.original.is_empty() || !command.spoken.is_empty())
+    if command.action == "done" || incomplete {
+        let voice = if command.spoken.is_empty() { "" }
+            else if s.settings.provider == "sixtydb" { "60dB" }
+            else if !s.settings.voice_name.is_empty() { s.settings.voice_name.clone() }
+            else { s.settings.voice_id.clone() }
+        s.history.record(.{
+            at: e.now
+            original: command.original.clone()
+            spoken: command.spoken.clone()
+            text: command.text.clone()
+            voice: move voice
+            incomplete
+        })
+    }
+    command
+}

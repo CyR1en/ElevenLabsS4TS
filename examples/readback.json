@@ -1,0 +1,14 @@
+{
+  "recognizer": "whisper",
+  "whisper_model": "base",
+  "whisper_device": "cpu",
+  "vocabulary": ["ElevenLabs", "S4TS"],
+  "replacements": [
+    {"phrase": "eleven labs", "replacement": "ElevenLabs"}
+  ],
+  "provider": "elevenlabs",
+  "tts_model": "eleven_flash_v2_5",
+  "speak": true,
+  "delivery": "none",
+  "history_days": 0
+}

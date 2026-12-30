@@ -1,0 +1,85 @@
+namespace s4ts
+
+@derive(std.Json)
+pub struct Entry {
+    // Tells lines apart, however alike they are. Zero until the log gives it a number.
+    pub id: u64 = 0
+    // Seconds since the Unix epoch.
+    pub at: u64
+    pub original: str = ""
+    pub spoken: str = ""
+    pub text: str
+    pub voice: str = ""
+    pub incomplete: bool = false
+}
+
+// The newest entry comes first.
+@derive(std.Json)
+pub struct History {
+    pub entries: Vec<Entry> = []
+}
+
+// The encoded log has to fit on one line of the 1 MiB event pipe, with room to
+// spare. An entry that doesn't fit is dropped whole, never cut mid-character.
+priv fn History.bound(mut h: History) {
+    let kept: u64 = 0
+    let used: u64 = 0
+    h.entries.retain { e =>
+        let size = std.json.encode(e).len() + 1
+        let fits = kept < 100 && used + size <= 524200
+        if fits {
+            kept += 1
+            used += size
+        }
+        fits
+    }
+}
+
+// An entry keeps its number for as long as it is in the log.
+pub fn History.number(mut h: History) {
+    let last: u64 = 0
+    for e in h.entries {
+        if e.id > last { last = e.id }
+    }
+    for e in mut h.entries {
+        if e.id == 0 {
+            last += 1
+            e.id = last
+        }
+    }
+}
+
+pub fn History.record(mut h: History, entry: Entry) {
+    if entry.text.trim_view().is_empty() { return }
+    h.entries.insert(0, entry.clone()) ?? return
+    h.number()
+    h.bound()
+}
+
+// Zero days means the log is never saved, so nothing expires in memory. The
+// size limits always apply, which also covers a log loaded from disk.
+pub fn History.prune(mut h: History, now: u64, days: u64) {
+    if days > 0 {
+        h.entries.retain { e => now.saturating_sub(e.at) / 86400 < days }
+    }
+    h.bound()
+}
+
+priv fn fold(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    for c in text.chars() { std.text.push_char(mut out, std.text.fold_char(c)) }
+    out
+}
+
+// A blank query matches every entry.
+pub fn History.search(h: History, query: str) -> Vec<Entry> {
+    let want = fold(query.trim_view())
+    h.entries.filter { e =>
+        fold(e.text).contains(want) || fold(e.original).contains(want) || fold(e.spoken).contains(want) || fold(e.voice).contains(want)
+    }
+}
+
+// The index counts every entry, not the results of a search.
+pub fn History.remove(mut h: History, index: u64) {
+    let _ = h.entries.remove(index) ?? return
+}

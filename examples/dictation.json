@@ -1,0 +1,9 @@
+{
+  "recognizer": "whisper",
+  "whisper_model": "base",
+  "activation": "hold",
+  "shortcut": "Ctrl+Shift+Space",
+  "speak": false,
+  "delivery": "paste",
+  "history_days": 0
+}

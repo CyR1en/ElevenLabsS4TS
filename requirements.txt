@@ -1,9 +1,17 @@
-transformers~=4.36.2
-elevenlabslib~=0.4.1
-websocket-client~=1.7.0
-PySide6~=6.5.0
-PyAudio~=0.2.13
-pyqtdarktheme~=2.1.0
-librosa~=0.10.0.post2
-soundfile~=0.12.1
-matplotlib~=3.7.1
+# Python 3.12 is the tested host. The speech engine is built from package.blood.
+elevenlabs==2.86.0
+httpx>=0.28,<1
+PySide6-Essentials>=6.8,<7
+sounddevice>=0.5.2,<1
+soundfile>=0.13,<1
+numpy>=2.1,<3
+pynput>=1.8.1,<2
+keyring>=25.6,<26
+# The transparent shell of the window on macOS.
+pyobjc-framework-Cocoa>=11; sys_platform == "darwin"
+pyobjc-framework-Quartz>=11; sys_platform == "darwin"
+faster-whisper==1.2.1
+# The Apple Silicon wheel offers optional Metal acceleration.
+ctranslate2>=4.9.5,<5; sys_platform == "darwin"
+# faster-whisper 1.2.1 calls av.open(metadata_errors=...), removed in PyAV 19.
+av>=17,<19

@@ -1,0 +1,7 @@
+Package {
+    name: "s4ts"
+    version: "2.0.0"
+    entry: "s4ts.main"
+    toolchain: "0.0.23"
+    src: "engine"
+}
