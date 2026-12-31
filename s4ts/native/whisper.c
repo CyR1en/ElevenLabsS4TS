@@ -17,6 +17,7 @@
 static void *load(const char *path) {
     wchar_t wide[1024];
     if (!MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, 1024)) return NULL;
+    for (wchar_t *at = wide; *at; at++) if (*at == L'/') *at = L'\\';  // Windows doesn't load a library from a path with "/".
     return (void *)LoadLibraryExW(wide, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 }
 static void *find(void *library, const char *name) { return (void *)GetProcAddress((HMODULE)library, name); }

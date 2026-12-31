@@ -8,7 +8,12 @@ Package {
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
-        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        // The one in Blood 0.0.28 can't be compiled on Windows: https://github.com/anomalyco/blood/issues/214
+        Dep {
+            name: "ui.desktop"
+            source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "e6c42ddbd5820fa8d3daaee6bb52e6c50f60bdd3", path: "pkg/ui/desktop" }
+            allow_ffi: true
+        }
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "motion", source: .Blood }
         Dep { name: "svg", source: .Blood }

@@ -606,11 +606,11 @@ bool s4ts_tray_show(const uint8_t *pixels, size_t size, uint32_t side) {
     AcquireSRWLockExclusive(&tray_lock);
     if (!tray_shown) {
         wchar_t path[4096];
-        HICON large = NULL, small = NULL;
-        if (GetModuleFileNameW(NULL, path, sizeof path / sizeof *path)) ExtractIconExW(path, 0, &large, &small, 1);
+        HICON large = NULL, little = NULL;
+        if (GetModuleFileNameW(NULL, path, sizeof path / sizeof *path)) ExtractIconExW(path, 0, &large, &little, 1);
         if (large) DestroyIcon(large);
         tray = (NOTIFYICONDATAW){.cbSize = sizeof tray, .hWnd = listener, .uID = 1, .uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
-            .uCallbackMessage = TRAY, .hIcon = small ? small : LoadIconW(NULL, IDI_APPLICATION), .szTip = L"S4TS", .uVersion = NOTIFYICON_VERSION_4};
+            .uCallbackMessage = TRAY, .hIcon = little ? little : LoadIconW(NULL, IDI_APPLICATION), .szTip = L"S4TS", .uVersion = NOTIFYICON_VERSION_4};
         tray_shown = Shell_NotifyIconW(NIM_ADD, &tray);
         if (tray_shown) Shell_NotifyIconW(NIM_SETVERSION, &tray);
     }

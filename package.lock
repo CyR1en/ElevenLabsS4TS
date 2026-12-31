@@ -78,9 +78,8 @@ Lock {
       name: "ui.desktop"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.28"
-      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
-      hash: "blake3:e4e07d8590da911b14f8192064170dc51ec9303924499fd6263daef58aa12a50"
+      commit: "e6c42ddbd5820fa8d3daaee6bb52e6c50f60bdd3"
+      hash: "blake3:16269c3a421ec17049816d4bd6a258ebb2c771ad6d921a6704d0e51383e93707"
       path: "pkg/ui/desktop"
       allow_ffi: true
     }

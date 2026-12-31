@@ -33,7 +33,7 @@ test "every model in the settings can be downloaded" {
         let found = model(id)
         assert found.id == id && found.size > 70000000 && found.sha256.len() == 64
     }
-    assert model("odd").id == "base" && model("turbo").path("/m") == "/m/ggml-large-v3-turbo.bin"
+    assert model("odd").id == "base" && model("turbo").path("/m") == s4ts.store.within("/m", "ggml-large-v3-turbo.bin")
 }
 
 test "hints leave room for the text" {

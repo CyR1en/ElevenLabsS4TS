@@ -46,9 +46,10 @@ test "damaged settings are reported and kept" {
 
 test "what can't be read isn't replaced" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/c/settings.json")?
-        assert load_settings("/c").problem.contains("Could not read settings from /c/settings.json")
-        assert problem("/c", s4ts.core.Settings {}).contains("Could not save settings to /c/settings.json")
+        let path = within("/c", "settings.json")
+        std.sys.Fs.make_dir_all(path)?
+        assert load_settings("/c").problem.contains("Could not read settings from $path")
+        assert problem("/c", s4ts.core.Settings {}).contains("Could not save settings to $path")
         assert std.sys.Fs.list("/c")?.len() == 1
     }
 }

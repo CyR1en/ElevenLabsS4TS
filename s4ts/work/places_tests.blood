@@ -2,18 +2,20 @@ namespace s4ts.work
 
 test "what comes with the program is found beside it" {
     provide { std.sys.MemFs, std.sys.Env.Test, s4ts.system.Native } {
-        std.sys.Env.TestControl.set("HOME", "/home/ada")
-        let here = std.path.parent(s4ts.system.take_text(s4ts.system.Native.program())) ?? ""
-        assert std.path.is_abs(here)
-        let above = std.path.parent(here) ?? ""
+        std.sys.Env.TestControl.set(if std.os.target() is .Windows { "LOCALAPPDATA" } else { "HOME" }, "/home/ada")
+        let here = s4ts.store.above(s4ts.system.take_text(s4ts.system.Native.program()))
+        assert s4ts.store.is_whole_path(here)
+        let above = s4ts.store.above(here)
         let bare = Places.find("/root")
-        assert bare.root == "/root" && bare.models.starts_with("/home/ada/") && bare.models.ends_with("S4TS/models")
-        std.sys.Fs.make_dir_all("$here/fonts")?
-        std.sys.Fs.write("$here/fonts/MonaSans-Regular.ttf", [1])?
-        assert Places.find("/root").fonts == "$here/fonts"
+        assert bare.root == "/root" && bare.models.starts_with("/home/ada") && bare.models.ends_with(s4ts.store.within("S4TS", "models"))
+        let beside = s4ts.store.within(here, "fonts")
+        std.sys.Fs.make_dir_all(beside)?
+        std.sys.Fs.write(s4ts.store.within(beside, "MonaSans-Regular.ttf"), [1])?
+        assert Places.find("/root").fonts == beside
         // An app's own folder comes first.
-        std.sys.Fs.make_dir_all("$above/Resources/fonts")?
-        std.sys.Fs.write("$above/Resources/fonts/MonaSans-Regular.ttf", [1])?
-        assert Places.find("/root").fonts == "$above/Resources/fonts"
+        let inside = s4ts.store.within(above, "Resources/fonts")
+        std.sys.Fs.make_dir_all(inside)?
+        std.sys.Fs.write(s4ts.store.within(inside, "MonaSans-Regular.ttf"), [1])?
+        assert Places.find("/root").fonts == inside
     }
 }
