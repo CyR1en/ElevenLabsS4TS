@@ -1,0 +1,379 @@
+namespace s4ts.window
+
+const KEYS_PAGE: str = "https://elevenlabs.io/app/developers/api-keys"
+/// How many samples are kept to be heard again.
+const MOST_SAMPLES: u64 = 8
+
+struct SampleClip { address: str, audio: Vec<u8> }
+
+/// What the page shows. It depends on the service, and on whether there is a key.
+@derive(Copy, Eq)
+pub enum VoicesPage { Connect, List, Sixty }
+
+/// The voices of the account.
+pub struct Voices {
+    pub all: Vec<s4ts.voice.Voice> = []
+    /// Those that the search leaves, and which one the arrow keys are at.
+    pub rows: Vec<s4ts.voice.Voice> = []
+    pub on: u64 = 0
+    pub bar: Bar = Bar {}
+    /// ElevenLabs didn't accept the key in use.
+    pub refused: bool = false
+    /// Why the voices of this key aren't here.
+    pub error: str = ""
+    /// Whether the account has none, as far as is known.
+    pub empty: bool = false
+    /// The voice that is heard.
+    pub playing: str = ""
+    /// Why the key in the field didn't work, and whether it can be saved anyway.
+    pub trouble: str = ""
+    pub anyway: bool = false
+    /// The page to connect is open although there is a key.
+    changing: bool = false
+    /// The key that the voices and the error belong to. None if nobody asked yet.
+    loaded: Option<str> = .None
+    /// The key in use, as this page last saw it.
+    key: str = ""
+    /// Only the latest request may answer. Zero is none.
+    loading: u64 = 0
+    trying: u64 = 0
+    tried: str = ""
+    sample: u64 = 0
+    sample_flag: s4ts.system.Flag = s4ts.system.NEVER
+    sample_address: str = ""
+    samples: Vec<SampleClip> = []
+    ticket: u64 = 0
+}
+
+/// Whether the voices couldn't be loaded, though the key may be fine.
+pub fn Voices.failed(v: Voices) -> bool { !v.error.is_empty() && !v.refused }
+pub fn Voices.is_loading(v: Voices) -> bool { v.loading != 0 }
+pub fn Voices.is_trying(v: Voices) -> bool { v.trying != 0 }
+
+fn Voices.next(mut v: Voices) -> u64 {
+    v.ticket += 1
+    v.ticket
+}
+
+pub fn App.voices_page(a: App) -> VoicesPage {
+    if service_of(a.control.session.settings) is .SixtyDb { return .Sixty }
+    if a.control.keys.elevenlabs.is_empty() && a.keys_read || a.voices.changing { .Connect } else { .List }
+}
+
+/// Match the settings and keys, however they were changed.
+fn App.sync_voices(mut a: App) needs { Reach } {
+    let key = a.control.keys.elevenlabs.clone()
+    if key != a.voices.key || service_of(a.control.session.settings) is .SixtyDb { a.voices.changing = false }
+    a.voices.key = key.clone()
+    if a.voices.loaded != .Some(key) {
+        a.stop_sample()
+        a.voices.all = []
+        a.voices.loaded = .None
+        a.voices.error = ""
+        a.voices.refused = false
+        a.voices.loading = 0
+        a.voices.empty = false
+    }
+    a.filter_voices()
+    if !(a.voices_page() is .Connect) { a.forget_attempt(true) }
+    if a.page is .Voices { a.load_voices(false) }
+}
+
+/// Load the voices of this key, unless that was tried. `again` repeats what failed.
+fn App.load_voices(mut a: App, again: bool) needs { Reach } {
+    let tried = a.voices.loaded is .Some(_)
+    if !(a.voices_page() is .List) || a.voices.loading != 0 || (tried && !(again && (a.voices.failed() || a.voices.empty))) { return }
+    a.reload_voices()
+}
+
+fn App.reload_voices(mut a: App) needs { Reach } {
+    let key = a.control.keys.elevenlabs.clone()
+    if key.is_empty() { return }
+    a.voices.loaded = .Some(key.clone())
+    a.voices.loading = a.voices.next()
+    a.control.jobs.push(.Voices { ticket: a.voices.loading, key, flag: s4ts.system.NEVER })
+}
+
+/// The list for a request came, or it didn't.
+fn App.voices_came(mut a: App, ticket: u64, found: Vec<s4ts.voice.Voice>, problem: str) needs { Reach } {
+    let refused = s4ts.voice.is_bad_key(problem)
+    if ticket == a.voices.trying {
+        let key = a.voices.tried.clone()
+        a.forget_attempt(false)
+        if !problem.is_empty() {
+            a.voices.trouble = problem.clone()
+            // A key limited to speech can't list voices, yet it can still say things.
+            a.voices.anyway = !refused
+            return
+        }
+        a.voices.all = found.clone()
+        a.voices.loaded = .Some(key.clone())
+        a.voices.key = key.clone()
+        a.voices.error = ""
+        a.voices.refused = false
+        a.voices.loading = 0
+        a.voices.empty = found.is_empty()
+        a.use_key(key)
+        return
+    }
+    if ticket != a.voices.loading { return }
+    a.voices.loading = 0
+    a.voices.error = problem.clone()
+    a.voices.refused = refused
+    a.voices.empty = problem.is_empty() && found.is_empty()
+    if problem.is_empty() { a.voices.all = found.clone() }
+    a.filter_voices()
+    a.voices_loaded()
+}
+
+fn App.voices_loaded(mut a: App) needs { Reach } {
+    a.settle()
+    a.filter_voices()
+    a.show_chosen()
+    a.refigure()
+    a.advise()
+}
+
+/// Bring the voice in use into sight.
+fn App.show_chosen(mut a: App) {
+    for i in 0..a.voices.rows.len() {
+        if a.voices.rows[i].id == a.control.session.settings.voice_id {
+            a.voices.on = i
+            a.wish(.Reveal { row: i })
+        }
+    }
+}
+
+/// Whether a text looks like the ID of a voice rather than a search.
+priv fn looks_like_id(text: str) -> bool {
+    let digits = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if std.text.is_ascii_digit(c) { digits = true }
+        else if c == 45 || c == 95 { if text.len() == 20 && !digits { continue } }
+        else if !std.text.is_ascii_alnum(c) { return false }
+    }
+    if text.len() == 20 && !text.contains("-") && !text.contains("_") { return true }
+    digits && text.len() >= 8 && text.len() <= 64
+}
+
+/// The search field or the voices changed.
+fn App.filter_voices(mut a: App) {
+    let query = a.fields.search.trimmed()
+    let c = a.control.session.settings.clone()
+    let all = a.voices.all.clone()
+    let there = false
+    for v in all { if v.id == c.voice_id { there = true } }
+    // Nobody chose the built-in one, so it is only there if the account has it.
+    if !c.voice_id.is_empty() && !a.built_in() && !there {
+        all.insert(0, .{ id: c.voice_id.clone(), name: if c.voice_name.is_empty() { c.voice_id.clone() } else { c.voice_name.clone() } }) ?? ()
+    }
+    let words = s4ts.core.fold(query).split(" ")
+    let rows = all.filter { v =>
+        let text = s4ts.core.fold("${v.name} ${v.about} ${v.id}")
+        let fits = true
+        for w in words { if !text.contains(w) { fits = false } }
+        fits
+    }
+    if rows.is_empty() && looks_like_id(query) { rows.push(.{ id: query.clone(), name: query.clone(), about: "Use this voice ID" }) }
+    a.voices.rows = move rows
+    if a.voices.on >= a.voices.rows.len() { a.voices.on = 0 }
+}
+
+/// What to say above the list, and whether it is about something wrong.
+pub fn App.voices_status(a: App) -> (str, bool) {
+    if !a.keys_read && a.control.keys.elevenlabs.is_empty() { return ("Waiting for this computer's key store…", false) }
+    if a.voices.loading != 0 { return ("Loading your voices…", false) }
+    if !a.voices.error.is_empty() {
+        let more = if !a.voices.refused { " You can still paste a voice ID above." }
+            else if a.eleven_kept is .Environment { " Change it in ${s4ts.store.Service.ElevenLabs.variable()}, then start S4TS again." }
+            else { "" }
+        return ("${a.voices.error}$more", true)
+    }
+    if a.voices.loaded is .Some(_) && a.voices.rows.is_empty() {
+        let query = a.fields.search.trimmed()
+        return (if query.is_empty() { "This account has no voices yet. Add one on elevenlabs.io, then reload." } else { "No voices match “${shortened(query, 40)}”." }, false)
+    }
+    ("", false)
+}
+
+/// Whether to offer another key beside what went wrong.
+pub fn App.may_change_key(a: App) -> bool { !a.voices.error.is_empty() && a.voices.loading == 0 && !(a.eleven_kept is .Environment) }
+
+/// More about the voice in use, once the list has loaded.
+pub fn App.voice_about(a: App) -> str {
+    let c = a.control.session.settings.clone()
+    let (_, about) = s4ts.voice.split_name(c.voice_name)
+    if !about.is_empty() { return about }
+    for v in a.voices.all { if v.id == c.voice_id { return v.about.clone() } }
+    ""
+}
+
+// Another key
+
+/// Ask for another ElevenLabs key. The current one stays until that works.
+fn App.change_key(mut a: App) needs { Reach } {
+    if a.eleven_kept is .Environment { return }
+    a.voices.changing = true
+    a.wish(.Focus { field: .Some(.Connect) })
+}
+
+fn App.keep_key(mut a: App) needs { Reach } {
+    a.voices.changing = false
+    a.forget_attempt(true)
+    a.wish(.Focus { field: .Some(.Search) })
+}
+
+/// Forget the last attempt, which was about another key than the one in the field.
+fn App.forget_attempt(mut a: App, clear: bool) {
+    a.voices.trying = 0
+    a.voices.tried = ""
+    a.voices.trouble = ""
+    a.voices.anyway = false
+    if clear { a.fields.connect.set("") }
+}
+
+fn App.connect(mut a: App) needs { Reach } {
+    let key = a.fields.connect.trimmed()
+    if key.is_empty() { return a.wish(.Focus { field: .Some(.Connect) }) }
+    if a.voices.trying != 0 || a.busy() { return }
+    a.forget_attempt(false)
+    a.voices.trying = a.voices.next()
+    a.voices.tried = key.clone()
+    a.control.jobs.push(.Voices { ticket: a.voices.trying, key, flag: s4ts.system.NEVER })
+}
+
+/// Save a key that works, or that someone wants anyway. During a job this waits for its end.
+fn App.use_key(mut a: App, key: str) needs { Reach } {
+    a.connected(key, false)
+    if a.control.keys.elevenlabs == key {
+        a.voices.changing = false
+        a.forget_attempt(true)
+        a.filter_voices()
+        a.voices_loaded()
+    }
+}
+
+fn App.use_sixty(mut a: App) needs { Reach } {
+    let id = a.fields.sixty.trimmed()
+    if id.is_empty() { return a.wish(.Focus { field: .Some(.Sixty) }) }
+    a.save(.{ sixtydb_voice_id: id, speak: true, ..a.settings() })
+}
+
+// Choosing and hearing
+
+/// Enter in the search takes the only match. With several, the arrow keys go through them.
+fn App.choose_found(mut a: App) needs { Reach } {
+    if a.voices.rows.is_empty() || a.voices.on >= a.voices.rows.len() { return }
+    if a.fields.search.trimmed().is_empty() && a.voices.on == 0 && a.voices.rows.len() > 1 { return }
+    let id = a.voices.rows[a.voices.on].id.clone()
+    a.choose_voice(id)
+}
+
+fn App.choose_voice(mut a: App, id: str) needs { Reach } {
+    let found: Option<s4ts.voice.Voice> = .None
+    for i in 0..a.voices.rows.len() {
+        if a.voices.rows[i].id == id {
+            found = .Some(a.voices.rows[i].clone())
+            a.voices.on = i
+        }
+    }
+    let voice = found.clone() ?? return
+    a.stop_sample()
+    let before = a.picked.clone()
+    a.picked = .Some("")
+    a.save(.{ voice_id: voice.id.clone(), voice_name: if voice.name == voice.id { "" } else { voice.name.clone() }, speak: true, ..a.settings() })
+    if a.control.session.settings.voice_id != voice.id { a.picked = before }
+    else if a.built_in() { s4ts.store.write_note(a.root(), "picked-voice", "") }  // Otherwise nobody could tell that it was chosen.
+    else { s4ts.store.drop_note(a.root(), "picked-voice") }
+}
+
+/// Samples are for you, so they use the system's speakers, never a call.
+fn App.play_sample(mut a: App, id: str) needs { Reach } {
+    let was = a.voices.playing.clone()
+    a.stop_sample()
+    if was == id || a.busy() { return }
+    let address = ""
+    let name = ""
+    for v in a.voices.rows {
+        if v.id == id {
+            address = v.sample.clone()
+            name = v.name.clone()
+        }
+    }
+    if address.is_empty() { return }
+    let audio: Vec<u8> = []
+    for s in a.voices.samples { if s.address == address { audio = s.audio.clone() } }
+    a.voices.playing = id.clone()
+    a.voices.sample = a.voices.next()
+    a.voices.sample_flag = s4ts.system.Flag.new()
+    a.voices.sample_address = address.clone()
+    a.control.jobs.push(.Sample { ticket: a.voices.sample, address, audio, volume: a.control.session.settings.volume, flag: a.voices.sample_flag })
+    a.plate.show(s4ts.look.figure(name))
+    a.plate.turn(.Play)
+}
+
+fn App.stop_sample(mut a: App) needs { Reach } {
+    if a.voices.playing.is_empty() { return }
+    a.voices.sample_flag.stop()
+    a.voices.playing = ""
+    a.voices.sample = 0
+    a.refigure()
+    if !a.busy() { a.plate.turn(.Idle) }
+}
+
+fn App.sample_came(mut a: App, ticket: u64, audio: Vec<u8>) {
+    if ticket != a.voices.sample { return }
+    let address = a.voices.sample_address.clone()
+    a.voices.samples.retain { s => s.address != address }
+    a.voices.samples.push(.{ address, audio: audio.clone() })
+    if a.voices.samples.len() > MOST_SAMPLES { let _ = a.voices.samples.remove(0) ?? return }
+}
+
+fn App.sample_over(mut a: App, ticket: u64, problem: str) needs { Reach } {
+    if ticket != a.voices.sample { return }
+    a.stop_sample()
+    if !problem.is_empty() { a.tell(problem, true) }
+}
+
+// The voice that S4TS picks
+
+/// Save a voice that nobody chose, with other changes. Few accounts have the built-in voice, and
+/// the first try should work.
+priv fn App.pick_voice(mut a: App, wanted: s4ts.core.Settings, key: Option<str>, quiet: bool) needs { Reach } {
+    let wanted = wanted.clone()
+    let there = false
+    for v in a.voices.all { if v.id == wanted.voice_id { there = true } }
+    let picks = a.unchosen() && !there && !a.voices.all.is_empty()
+    if picks {
+        wanted.voice_id = a.voices.all[0].id.clone()
+        wanted.voice_name = a.voices.all[0].name.clone()
+    }
+    a.save_all(wanted, .ElevenLabs, key, quiet)
+    if picks && a.control.session.settings.voice_id == wanted.voice_id {
+        a.picked = .Some(wanted.voice_id.clone())
+        s4ts.store.write_note(a.root(), "picked-voice", wanted.voice_id)
+    }
+}
+
+/// Change what had to wait. A job uses the settings that it started with.
+fn App.settle(mut a: App) needs { Reach } {
+    if a.busy() || a.quitting { return }
+    if !a.new_key.is_empty() {
+        let key = a.new_key.clone()
+        a.new_key = ""
+        a.connected(key, true)
+    }
+    if service_of(a.control.session.settings) is .ElevenLabs {
+        let wanted = a.settings()
+        a.pick_voice(wanted, .None, true)
+    }
+}
+
+fn App.connected(mut a: App, key: str, quiet: bool) needs { Reach } {
+    if a.busy() {
+        a.new_key = key.clone()
+        return
+    }
+    a.pick_voice(.{ provider: "elevenlabs", ..a.settings() }, .Some(key.clone()), quiet)
+}

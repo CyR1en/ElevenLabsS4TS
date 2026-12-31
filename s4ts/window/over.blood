@@ -1,0 +1,28 @@
+namespace s4ts.window
+
+/// How high the words over other apps are, with the round plate beside them.
+pub const OVER: f32 = 70.0
+const DISC: f32 = 54.0
+
+/// How wide they are, for the window that shows them.
+pub fn App.over_width(a: App) -> f32 needs { Ruler } {
+    let title = std.f32.min(360.0, Ruler.width(a.host, a.overlay.title, 14.0, s4ts.look.STRONG))
+    let hint = Ruler.width(a.host, a.overlay.hint, 13.0, s4ts.look.TEXT)
+    std.f32.ceil(8.0 + DISC + 14.0 + std.f32.max(title, hint) + 30.0)
+}
+
+/// What is happening, over other apps.
+pub fn draw_over(a: App, art: Art, mut v: ui.View<Msg>) {
+    let look = art.look
+    let ground = if a.clear { look.glass() } else { s4ts.look.ink(look.body) }
+    let edge = if a.clear { ui.Color.clear() } else { s4ts.look.ink(look.edge) }
+    v.row("over", .{ w: .Fill, h: .Fill, align: .Center, gap: 14.0, pad: ui.Insets { left: 8.0, top: 8.0, right: 30.0, bottom: 8.0 }, style: v.style(.{ bg: .Some(ground), border_w: 1.0, border: .Some(edge), corners: .Capsule }) }) { mut v =>
+        v.image("sand", .{ w: DISC, h: DISC }, art.small)
+        v.decorative()
+        v.col("words", .{ w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            elided(mut v, "title", a.overlay.title, "", 360.0, 14.0, s4ts.look.STRONG, look.ink)
+            v.describe_live_polite()
+            if !a.overlay.hint.is_empty() { words(mut v, "hint", a.overlay.hint, 13.0, s4ts.look.TEXT, look.lit_ink) }
+        }
+    }
+}

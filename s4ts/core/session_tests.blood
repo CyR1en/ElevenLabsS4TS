@@ -1,0 +1,136 @@
+namespace s4ts.core
+
+const ALL: Access = Access { elevenlabs: true }
+const NONE: Access = Access {}
+
+priv fn press(mut s: Session) -> Command { s.send(.Press { origin: .Shortcut }, ALL, 0) }
+
+priv fn step(mut s: Session, e: Event) -> Command { s.send(e, NONE, 0) }
+
+test "default path records until release, recognizes once then plays" {
+    let s = Session {}
+    assert press(mut s).action == .Record
+    assert press(mut s).action == .Ignore
+    assert step(mut s, .Release { origin: .Button }).action == .Ignore
+    assert step(mut s, .Release { origin: .Shortcut }).action == .Capture
+    assert step(mut s, .Captured { job: 1 }).action == .Transcribe
+    let task = step(mut s, .Transcribed { job: 1, text: " Hello. " })
+    assert task.action == .Synthesize
+    assert task.text == "Hello."
+    assert step(mut s, .Synthesized { job: 1 }).action == .Play
+    let done = step(mut s, .Played { job: 1 })
+    assert done.action == .Done
+    assert done.original == "Hello."
+    assert done.text == done.spoken
+    assert s.phase == .Idle
+    assert s.history.entries.len() == 1
+    assert s.history.entries[0].voice == "Eldrin"
+}
+
+test "toggle transcribes locally and never synthesizes in text-only mode" {
+    let s = Session { settings: .{ activation: "toggle", speak: false, delivery: "paste" } }
+    assert step(mut s, .Press { origin: .Button }).action == .Record
+    assert step(mut s, .Release { origin: .Button }).action == .Ignore
+    assert step(mut s, .Press { origin: .Button }).action == .Capture
+    assert step(mut s, .Captured { job: 1 }).action == .Transcribe
+    let command = step(mut s, .Transcribed { job: 1, text: "Local." })
+    assert command.action == .Copy
+    assert command.spoken == ""
+    assert step(mut s, .Delivered { job: 1 }).action == .Done
+    assert s.history.entries[0].voice == ""
+}
+
+test "playback delivers the exact text sent to the voice and replay needs no provider" {
+    let s = Session { settings: .{
+        delivery: "paste"
+        replacements: [.{ phrase: "blood lang", replacement: "Blood" }]
+    } }
+    assert press(mut s).action == .Record
+    assert step(mut s, .Release { origin: .Shortcut }).action == .Capture
+    assert step(mut s, .Captured { job: 1 }).action == .Transcribe
+    let speak = step(mut s, .Transcribed { job: 1, text: "Try blood lang" })
+    assert speak.text == "Try Blood"
+    assert step(mut s, .Synthesized { job: 1 }).action == .Play
+    let paste = step(mut s, .Played { job: 1 })
+    assert paste.action == .Paste
+    assert paste.original == "Try blood lang"
+    assert paste.spoken == "Try Blood"
+    assert paste.text == speak.text
+    assert step(mut s, .Delivered { job: 1 }).action == .Done
+    assert step(mut s, .Replay { sound: true }).action == .Play
+    assert step(mut s, .Played { job: 2 }).action == .Replayed
+    assert step(mut s, .Replay { sound: false }).action == .Failed
+    assert s.history.entries.len() == 1
+}
+
+test "old jobs cannot start another billed request or reach the clipboard" {
+    let s = Session {}
+    let old = s.send(.File, ALL, 0).job
+    assert step(mut s, .Cancel).action == .Cancelled
+    let next = s.send(.File, ALL, 0).job
+    assert old != next
+    assert step(mut s, .Failed { job: old, reason: "late" }).action == .Ignore
+    assert step(mut s, .Transcribed { job: old, text: "late" }).action == .Ignore
+    assert step(mut s, .Played { job: next }).action == .Ignore
+    assert step(mut s, .Transcribed { job: next, text: "Now." }).action == .Synthesize
+    assert step(mut s, .Cancel).action == .Cancelled
+    assert step(mut s, .Synthesized { job: next }).action == .Ignore
+    assert s.phase == .Idle
+    assert s.history.entries.is_empty()
+}
+
+test "silent or failed recognition returns to ready without a request for speech" {
+    let s = Session {}
+    let start = s.send(.File, ALL, 0)
+    assert step(mut s, .Transcribed { job: start.job, text: "   " }).action == .Failed
+    assert s.phase == .Idle
+    let second = press(mut s)
+    let failure = step(mut s, .Failed { job: second.job, reason: "Check mic" })
+    assert failure.message == "Check mic"
+    assert failure.action == .Failed
+    assert s.phase == .Idle
+}
+
+test "typed speech skips the microphone and is never pasted" {
+    let s = Session { settings: .{ speak: false, delivery: "paste" } }
+    assert step(mut s, .Speak { text: "test" }).action == .Failed
+    let command = s.send(.Speak { text: "Hello!" }, ALL, 0)
+    assert command.action == .Synthesize
+    assert command.spoken == "Hello!"
+    assert step(mut s, .Synthesized { job: command.job }).action == .Play
+    assert step(mut s, .Played { job: command.job }).action == .Done
+}
+
+test "a failed late step keeps the spoken text but cancelling discards it" {
+    let s = Session { settings: .{ delivery: "paste" } }
+    let file = s.send(.File, ALL, 5).job
+    assert step(mut s, .Transcribed { job: file, text: "Keep me." }).action == .Synthesize
+    assert step(mut s, .Synthesized { job: file }).action == .Play
+    let result = s.send(.Failed { job: file, reason: "No speaker" }, NONE, 9)
+    assert result.action == .Failed
+    assert result.spoken == "Keep me."
+    assert step(mut s, .Played { job: file }).action == .Ignore
+    let second = s.send(.File, ALL, 10).job
+    assert step(mut s, .Transcribed { job: second, text: "Discard me." }).action == .Synthesize
+    assert step(mut s, .Cancel).action == .Cancelled
+    assert s.history.entries.len() == 1
+    assert s.history.entries[0].incomplete
+    assert s.history.entries[0].text == "Keep me."
+    assert s.history.entries[0].at == 9
+}
+
+test "a recording can be stopped from a different control" {
+    let s = Session { settings: .{ activation: "toggle", speak: false } }
+    assert step(mut s, .Toggle { origin: .Tray }).action == .Record
+    assert step(mut s, .Press { origin: .Shortcut }).action == .Capture
+    let hold = Session { settings: .{ speak: false } }
+    assert step(mut hold, .Press { origin: .Shortcut }).action == .Record
+    assert step(mut hold, .Stop).action == .Capture
+}
+
+test "text beyond the limit of one request is refused" {
+    let s = Session {}
+    let command = s.send(.Speak { text: std.text.repeat("x", MOST_TEXT + 1) }, ALL, 0)
+    assert command.action == .Failed
+    assert command.message.contains("5000 character limit")
+}

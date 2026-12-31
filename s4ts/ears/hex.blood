@@ -1,0 +1,157 @@
+/// Hex: https://github.com/anomalyco/hex/blob/HEAD/docs/cli.md
+namespace s4ts.ears
+
+/// What Hex needs from this computer's surroundings, as they were when S4TS opened.
+pub struct Surroundings {
+    /// Where the program may be, the best place first.
+    pub folders: Vec<str> = []
+    /// What Hex gets to know of the environment, which leaves out the API keys.
+    pub variables: Vec<str> = []
+    /// Where temporary files go.
+    pub temporary: str = ""
+}
+
+/// Look around, once.
+pub fn Surroundings.new() -> Surroundings needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let folders: Vec<str> = match std.os.target() {
+        .Windows => [s4ts.store.within(std.sys.Env.var("APPDATA") ?? "", "hex\\bin")]
+        .MacOs => ["/Applications/Hex.app/Contents/MacOS", s4ts.store.within(home, "Applications/Hex.app/Contents/MacOS")]
+        // Apps that start from a Linux desktop often lack the user's own folders on PATH.
+        _ => [
+            s4ts.store.within(home, ".local/bin"), s4ts.store.within(home, ".nix-profile/bin"), "/usr/local/bin", "/usr/bin"
+            "/run/current-system/sw/bin", "/home/linuxbrew/.linuxbrew/bin"
+        ]
+    }
+    let between = if std.os.target() is .Windows { ";" } else { ":" }
+    for folder in (std.sys.Env.var("PATH") ?? "").split(between) { folders.push(folder.trim_bytes({ c => c == 34 })) }
+    // A relative one could run a program from wherever S4TS was started.
+    folders.retain { folder => s4ts.store.is_whole_path(folder) }
+    let variables: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let name = std.text.from_utf8_lossy(entry.key.view_of())
+        if name == "ELEVENLABS_API_KEY" || name == "SIXTYDB_API_KEY" || name == "BLOOD_THREADS" { continue }
+        variables.push("$name=${std.text.from_utf8_lossy(entry.value.view_of())}")
+    }
+    Surroundings { folders, variables, temporary: std.sys.temp_dir() }
+}
+
+/// Where Hex is installed. Blank if it isn't.
+pub fn Surroundings.hex(s: Surroundings) -> str needs { std.sys.Fs } {
+    // hex.com is the program for a console, and the hex.exe beside it is the app.
+    let names: Vec<str> = if std.os.target() is .Windows { ["hex.com", "hex.exe"] } else { ["hex"] }
+    for folder in s.folders {
+        for name in names {
+            let path = s4ts.store.within(folder, name)
+            let found = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? continue
+            if !(found.kind is .File) { continue }
+            if !(std.os.target() is .Windows) && (found.mode & 73) == 0 { continue }
+            // Mac disks usually ignore case, so this could open an unrelated Hex.app, whose own
+            // program is called Hex.
+            if std.os.target() is .MacOs {
+                let same = false
+                for entry in std.sys.Fs.list(folder) ?? [] { same = same || entry.name == name }
+                if !same { continue }
+            }
+            return path
+        }
+    }
+    ""
+}
+
+/// The text in a WAV or MP3 recording. A blank model or language means the one selected in Hex.
+/// Hex never downloads a model here, but says which one is missing.
+pub fn transcribe_hex(s: Surroundings, audio: Vec<u8>, model: str, language: str, flag: s4ts.system.Flag) -> str needs { s4ts.system.Native, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { s4ts.core.Trouble } {
+    let program = s.hex()
+    if program.is_empty() { fail trouble("Hex is not installed. Install it or choose another recognizer.") }
+    let kind = if audio.len() > 11 && audio[0] == 82 && audio[8] == 87 { "wav" } else { "mp3" }
+    let (process, number) = std.sys.Fs.temp_seed("s4ts")
+    let folder = s4ts.store.within(s.temporary, "s4ts-$process-$number")
+    let path = s4ts.store.within(folder, "recording.$kind")
+    // Only this user can open it, and it is gone afterwards.
+    std.sys.Fs.create_dir_mode(folder, 448) catch { e => fail trouble("Could not run Hex: ${s4ts.store.why(e)}.") }
+    defer sweep(folder)
+    std.sys.Fs.write(path, audio) catch { e => fail trouble("Could not run Hex: ${s4ts.store.why(e)}.") }
+
+    let command = std.sys.command(program)
+    for arg in ["transcribe", "--json"] { std.sys.arg(mut command, arg) }
+    if !model.trim().is_empty() { std.sys.arg(mut command, "--model=${model.trim()}") }
+    if !language.trim().is_empty() { std.sys.arg(mut command, "--language=${language.trim()}") }
+    std.sys.arg(mut command, path)
+    command.cwd = s4ts.store.above(program)  // Windows also looks for libraries there.
+    command.env = .Some(s.variables.clone())
+    // Loading a model can take minutes the first time. After that, this allows about four times the
+    // length of the recording.
+    let limit = 300 + audio.len() / 8000
+    let (code, output) = run(command, limit, flag)?
+    understand(code, output, path)?
+}
+
+/// Windows refuses to delete a file until the last program closes it.
+priv fn sweep(folder: str) needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0..20 {
+        if (try std.sys.Fs.remove_tree(folder)).is_ok() { return }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// The exit code and what the program said, or a failure once the flag is set or the time is over.
+priv fn run(command: std.sys.Command, limit: u64, flag: s4ts.system.Flag) -> (i32, Vec<u8>) needs { s4ts.system.Native, std.sys.Clock, std.sys.Process } fails { s4ts.core.Trouble } {
+    let until = std.sys.Clock.now() + limit * 1000000000
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child: std.sys.IoChild = std.sys.spawn_io(command, options) catch { e => fail trouble("Could not run Hex: ${s4ts.store.why(e)}.") }
+    let said = std.bytes.Bytes.new()
+    let problem = ""
+    loop {
+        if flag.stopped() { problem = "Cancelled" }
+        if std.sys.Clock.now() > until { problem = "Hex took too long to transcribe the recording." }
+        if !problem.is_empty() { break }
+        let count = std.sys.IoChild.read_stdout_within(mut child, mut said, 100000000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue
+            std.sys.IoError { .. } => 0
+        }
+        if count == 0 { break }
+    }
+    if problem.is_empty() {
+        match std.sys.IoChild.wait_within(mut child, 5000000000) ?? .None {
+            .Some(.Code { code }) => {
+                std.sys.IoChild.abort(move child)
+                return (code.to_i32(), said.into_vec())
+            }
+            _ => problem = "Hex could not transcribe the recording."
+        }
+    }
+    // Hex documents Ctrl-C as the way to end both itself and the service that it starts.
+    std.sys.Process.kill(std.sys.IoChild.pid(child).to_u64(), 2) ?? ()
+    let _ = try std.sys.IoChild.wait_within(mut child, 2000000000)
+    std.sys.IoChild.abort(move child)
+    fail trouble(problem)
+}
+
+/// One short line without anything odd, fit to be shown.
+priv fn clean(text: str) -> str {
+    let line = ""
+    for c in text.chars() { if is_plain(c) { std.text.push_char(mut line, c) } else { line.push(" ") } }
+    s4ts.core.beginning(s4ts.core.flat(line), 300)
+}
+
+/// Neither a control character, nor one that turns the text around it.
+priv fn is_plain(c: std.text.Char) -> bool {
+    let code: u32 = c
+    code >= 32 && !(code >= 127 && code < 160) && !(code >= 0x200B && code <= 0x200F) && !(code >= 0x202A && code <= 0x202E) && !(code >= 0x2060 && code <= 0x206F) && code != 0xFEFF
+}
+
+priv fn word(from: std.json.Value, name: str) -> Option<str> { from.get_view(name)?.as_str() }
+
+fn understand(code: i32, output: Vec<u8>, path: str) -> str fails { s4ts.core.Trouble } {
+    let reply = std.json.Value.parse_bytes(output) ?? std.json.Value.Null
+    if code == 0 && word(reply, "text") is .Some(text) { return text.trim() }
+    if (word(reply, "code") ?? "") == "no-speech" { return "" }
+    // The command line was not understood.
+    if code == 2 { fail trouble("This version of Hex cannot transcribe recordings. Update Hex and try again.") }
+    // Only the reply's own message is shown, as anything else could hold what was said.
+    let message = (word(reply, "message") ?? "").replace(path, "the recording")
+    let message = clean(message)
+    if message.is_empty() { fail trouble("Hex could not transcribe (exit code $code).") }
+    fail trouble("Hex: $message")
+}

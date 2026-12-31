@@ -1,0 +1,122 @@
+namespace s4ts.ears
+
+fn small() -> Model { Model { id: "test", size: 3, sha256: std.enc.hex_32(std.crypto.sha256("abc")) } }
+
+fn fetch_problem(m: Model) -> str needs { std.sys.Fs, s4ts.system.Web } {
+    try { m.fetch("/models", s4ts.system.NEVER)?; "" } catch { s4ts.core.Trouble { message } => message }
+}
+
+test "a model is checked before it gets its name" {
+    provide { std.sys.MemFs, s4ts.trial.Depot(std.bytes.of_str("abc"), s4ts.trial.say(200, "")) } {
+        assert !small().is_here("/models")
+        assert fetch_problem(small()) == ""
+        assert small().is_here("/models") && std.sys.Fs.read_text("/models/ggml-test.bin")? == "abc"
+        assert std.sys.Fs.list("/models")?.len() == 1
+        let asked = s4ts.trial.Asked.asked()
+        assert asked[0].url.ends_with("/ggml-test.bin") && asked[0].url.starts_with("https://huggingface.co/ggerganov/whisper.cpp/resolve/") && asked[0].most == 3
+        assert !Model { size: 4, ..small() }.is_here("/models")
+    }
+    provide { std.sys.MemFs, s4ts.trial.Depot(std.bytes.of_str("abd"), s4ts.trial.say(206, "")) } {
+        assert fetch_problem(small()).contains("did not arrive in one piece")
+        assert std.sys.Fs.list("/models")?.is_empty()
+    }
+}
+
+test "a failed download says what to check" {
+    for (turn, part) in [(s4ts.trial.say(404, ""), "Try again later"), (s4ts.trial.fall(.Offline), "internet connection"), (s4ts.trial.fall(.NotWritten), "disk space")] {
+        provide { std.sys.MemFs, s4ts.trial.Depot([], turn.clone()) } { assert fetch_problem(small()).contains(part) }
+    }
+}
+
+test "every model in the settings can be downloaded" {
+    for id in ["tiny", "base", "small", "medium", "large-v3", "turbo"] {
+        let found = model(id)
+        assert found.id == id && found.size > 70000000 && found.sha256.len() == 64
+    }
+    assert model("odd").id == "base" && model("turbo").path("/m") == "/m/ggml-large-v3-turbo.bin"
+}
+
+test "hints leave room for the text" {
+    assert hints([]) == "" && hints([" Brood \n War ", "", "Blood"]) == "Brood War, Blood"
+    let many: Vec<str> = []
+    for _ in 0..100 { many.push("x".repeat(48)) }
+    assert std.text.char_count(hints(many)) == 398
+}
+
+// Hex, played by a script
+
+const SCRIPT_START: str = "#!/bin/sh\nfor path; do :; done\n"
+
+fn hex(body: str, model: str, flag: s4ts.system.Flag) -> (str, str) needs { s4ts.system.Native, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let place = std.sys.temp_dir()
+    let (process, number) = std.sys.Fs.temp_seed("s4ts-hex-test")
+    let root = std.path.join(std.sys.Fs.resolve(place)?, "s4ts-hex-test-$process-$number")
+    std.sys.Fs.make_dir_all("$root/bin")?
+    std.sys.Fs.make_dir_all("$root/tmp")?
+    let program = "$root/bin/hex"
+    let file: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(program), .ReadWriteCreateNew, 448)?
+    let written = try std.sys.Fs.write_all(file, "$SCRIPT_START$body\n")
+    std.sys.Fs.close(move file)?
+    written?
+    let around = Surroundings { folders: ["$root/bin"], variables: ["PATH=/usr/bin:/bin"], temporary: "$root/tmp" }
+    let result = try { (transcribe_hex(around, s4ts.trial.wav(100), model, "en", flag)?, "") } catch {
+        s4ts.core.Trouble { message } => ("", message)
+    }
+    // The recording must be gone, and its folder with it.
+    let left = std.sys.Fs.list("$root/tmp")?.len()
+    std.sys.Fs.remove_tree(root)?
+    if left > 0 { ("", "It left the recording.") } else { result }
+}
+
+@target(os: "macos")
+test "Hex gets a private copy of the recording" {
+    provide { std.sys.Host, s4ts.system.Native } {
+        let body = r#"printf '{"text":" %s %s %s %s %s %s "}' "$1" "$2" "$3" "$4" "$(wc -c < "$path" | tr -d ' ')" "$(stat -f %Lp "$(dirname "$path")")""#
+        let (text, problem) = hex(body, " --help ", s4ts.system.NEVER)?
+        assert problem == "" && text == "transcribe --json --model=--help --language=en 100 700"
+    }
+}
+
+@target(os: "macos")
+test "what Hex says is safe to show" {
+    provide { std.sys.Host, s4ts.system.Native } {
+        for (body, text, problem) in [
+            ("echo '{\"code\":\"no-speech\",\"message\":\"none\"}'; exit 4", "", "")
+            (r#"printf '{"code":"x","message":"bad\\u001b\\n %s: \\u202eno"}' "$path"; exit 1"#, "", "Hex: bad the recording: no")
+            ("echo secret >&2; exit 1", "", "Hex could not transcribe (exit code 1).")
+            ("echo '{\"text\":null}'", "", "Hex could not transcribe (exit code 0).")
+            ("echo '[1]'", "", "Hex could not transcribe (exit code 0).")
+            ("exit 2", "", "This version of Hex cannot transcribe recordings. Update Hex and try again.")
+            ("head -c 300000 /dev/zero >&2; printf '{\"text\":\"'; head -c 400000 /dev/zero | tr '\\0' 'a'; echo '\"}'", "a".repeat(400000), "")
+        ] {
+            assert hex(body, "", s4ts.system.NEVER)? == (text.clone(), problem.clone())
+        }
+    }
+}
+
+@target(os: "macos")
+test "cancelling ends Hex and what it started" {
+    provide { std.sys.Host, s4ts.system.Native, std.tasks.PoolTasks } {
+        let flag = s4ts.system.Flag.new()
+        let from = std.sys.Clock.now()
+        scope {
+            let job = fork {
+                std.sys.Clock.sleep(std.time.millis(400))
+                flag.stop()
+            }
+            let result = try hex("trap '' INT; sleep 60 & sleep 60", "", flag)
+            std.tasks.Task.join_ok(move job)
+            assert result?.1 == "Cancelled"
+        }
+        assert std.sys.Clock.now() - from < 6000000000
+    }
+}
+
+test "Hex is only found where it can run" {
+    provide { std.sys.MemFs } {
+        assert Surroundings {}.hex() == ""
+        let around = Surroundings { folders: ["/a", "/b"] }
+        std.sys.Fs.make_dir_all("/b/hex")?
+        assert around.hex() == ""
+    }
+}

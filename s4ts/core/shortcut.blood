@@ -1,0 +1,129 @@
+/// The key combination that works in every app. It is written as S4TS 2 did, where on a Mac "Ctrl"
+/// is Command and "Meta" is Control.
+namespace s4ts.core
+
+/// One bit for each modifier, as the C functions know them.
+pub const COMMAND: u32 = 1  // Or the Windows key, or Super.
+pub const CONTROL: u32 = 2
+pub const OPTION: u32 = 4  // Or Alt.
+pub const SHIFT: u32 = 8
+
+@derive(Eq)
+pub struct Chord {
+    pub modifiers: u32
+    /// Such as "Space", "F5", "A" or "7".
+    pub key: str
+}
+
+priv fn is_mac() -> bool { std.os.target() is .MacOs }
+
+/// How the settings write each modifier here, in their order.
+priv fn written() -> [(str, u32); 4] {
+    if is_mac() { [("Meta", CONTROL), ("Ctrl", COMMAND), ("Alt", OPTION), ("Shift", SHIFT)] }
+    else { [("Meta", COMMAND), ("Ctrl", CONTROL), ("Alt", OPTION), ("Shift", SHIFT)] }
+}
+
+/// The keys with a name, and how a Mac shows them.
+priv fn named() -> Vec<(str, str)> {
+    [
+        ("Space", "Space"), ("Return", "↩"), ("Backspace", "⌫"), ("Del", "⌦"), ("Home", "↖"), ("End", "↘"), ("PgUp", "⇞")
+        ("PgDown", "⇟"), ("Left", "←"), ("Right", "→"), ("Up", "↑"), ("Down", "↓")
+    ]
+}
+
+/// The number of a function key, or zero.
+priv fn function_key(key: str) -> u64 {
+    if !key.starts_with("F") { return 0 }
+    let n = std.text.parse_u64(key[1..key.len()]) ?? return 0
+    if n > 20 { 0 } else { n }
+}
+
+priv fn is_usable(key: str) -> bool {
+    if key.len() == 1 { return std.text.is_ascii_upper(key.byte(0)) || std.text.is_ascii_digit(key.byte(0)) }
+    if function_key(key) > 0 { return true }
+    for (name, _) in named() { if name == key { return true } }
+    false
+}
+
+pub fn Chord.to_text(c: Chord) -> str {
+    let out = ""
+    for (name, bit) in written() { if (c.modifiers & bit) != 0 { out.push("$name+") } }
+    out.push(c.key)
+    out
+}
+
+/// As this system writes it.
+pub fn Chord.shown(c: Chord) -> str {
+    let out = ""
+    if is_mac() {
+        for (sign, bit) in [("⌃", CONTROL), ("⌥", OPTION), ("⇧", SHIFT), ("⌘", COMMAND)] { if (c.modifiers & bit) != 0 { out.push(sign) } }
+        for (name, sign) in named() { if name == c.key { return "$out$sign" } }
+    } else {
+        let super_name = if std.os.target() is .Windows { "Win" } else { "Super" }
+        for (name, bit) in [(super_name, COMMAND), ("Ctrl", CONTROL), ("Alt", OPTION), ("Shift", SHIFT)] { if (c.modifiers & bit) != 0 { out.push("$name+") } }
+    }
+    "$out${c.key}"
+}
+
+/// The combination that the C functions report: the modifiers, then the number of a key with a name,
+/// then the letter of any other.
+pub fn pressed_chord(which: u32) -> Option<Chord> {
+    let modifiers = which & 15
+    let name = ((which >> 8) & 255).to_u64()
+    let names = named()
+    if name > names.len() { return .Some(.{ modifiers, key: "F${name - names.len()}" }) }
+    if name > 0 { return .Some(.{ modifiers, key: names[name - 1].0.clone() }) }
+    let c = std.text.Char.check(which >> 16) ?? return .None
+    if c == '\0' { return .None }
+    let key = ""
+    std.text.push_char(mut key, c)
+    .Some(.{ modifiers, key })
+}
+
+/// Which modifiers to press, for the user.
+pub fn modifier_names() -> str {
+    match std.os.target() {
+        .MacOs => "Command, Option or Control"
+        .Windows => "Ctrl, Alt or the Windows key"
+        _ => "Ctrl, Alt or Super"
+    }
+}
+
+/// Whether a combination can work everywhere without getting in the way.
+pub fn Chord.validate(c: Chord) fails { Trouble } {
+    if c.key == "Esc" { fail Trouble { message: "Escape is reserved for cancelling. Choose another key." } }
+    if !is_usable(c.key) {
+        fail Trouble { message: "“${c.shown()}” can't be used as a shortcut. Try a letter, digit, arrow or Space with ${modifier_names()}, or a function key from F1 to F20." }
+    }
+    if function_key(c.key) == 0 && (c.modifiers & (COMMAND | CONTROL | OPTION)) == 0 {
+        fail Trouble { message: "Add ${modifier_names()} to “${c.shown()}” so typing doesn't trigger it." }
+    }
+    if c.key == "V" && c.modifiers == (if is_mac() { COMMAND } else { CONTROL }) {
+        fail Trouble { message: "That is the paste shortcut, which S4TS uses itself. Choose another." }
+    }
+}
+
+/// Read a combination from the settings. A blank one means that there is no shortcut.
+pub fn parse_chord(text: str) -> Option<Chord> fails { Trouble } {
+    if text.trim_view().is_empty() { return .None }
+    let chord = Chord { modifiers: 0, key: "" }
+    for part in text.trim().split("+") {
+        let word = part.trim()
+        let bit: u32 = 0
+        for (name, value) in written() { if std.text.eq_ignore_ascii_case(word, name) { bit = value } }
+        if word.is_empty() || word.contains(",") || !chord.key.is_empty() {
+            fail Trouble { message: "Use one key combination, such as ${Chord { modifiers: if is_mac() { COMMAND | OPTION } else { CONTROL | OPTION }, key: "Space" }.shown()}." }
+        }
+        if bit != 0 { chord.modifiers |= bit } else { chord.key = canonical(word) }
+    }
+    chord.validate()?
+    .Some(chord)
+}
+
+/// The usual spelling of a key.
+priv fn canonical(word: str) -> str {
+    for (name, _) in named() { if std.text.eq_ignore_ascii_case(word, name) { return name.clone() } }
+    if std.text.eq_ignore_ascii_case(word, "Delete") { return "Del" }
+    if std.text.eq_ignore_ascii_case(word, "Escape") { return "Esc" }
+    capital(word)
+}

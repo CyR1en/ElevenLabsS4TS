@@ -1,0 +1,174 @@
+/// A Chladni plate. Sand on a vibrating plate gathers where the plate stands still, so every
+/// sound has its own figure, and here every voice does.
+namespace s4ts.look
+
+pub const QUARTZ: u32 = 0xEFE8DA
+
+const TINTS: [u32; 8] = [0xEFE8DA, 0xE6C878, 0xE39A9F, 0x86C9A6, 0x93ABEB, 0xBFA4E8, 0xE0A67E, 0x8DC7D8]
+
+/// Two standing waves: n, m and p, q nodes, their symmetry, and the strength of the second.
+@derive(Copy, Eq)
+pub struct Wave {
+    pub n: f32
+    pub m: f32
+    pub p: f32
+    pub q: f32
+    pub symmetry: f32
+    pub second: f32
+}
+
+priv fn wave(n: f32, m: f32, p: f32, q: f32, symmetry: f32, second: f32) -> Wave {
+    Wave { n, m, p, q, symmetry, second }
+}
+
+/// Waves of one parity share both axes, which keeps every figure symmetrical.
+pub const WAVES: [Wave; 32] = [
+    wave(2.0, 4.0, 4.0, 6.0, 1.0, 0.55),
+    wave(2.0, 6.0, 0.0, 4.0, 1.0, -0.35),
+    wave(2.0, 6.0, 0.0, 4.0, -1.0, -0.35),
+    wave(2.0, 6.0, 4.0, 6.0, 1.0, -0.55),
+    wave(2.0, 6.0, 0.0, 6.0, 1.0, -0.55),
+    wave(2.0, 6.0, 4.0, 8.0, 1.0, -0.55),
+    wave(4.0, 6.0, 0.0, 2.0, 1.0, 0.35),
+    wave(4.0, 6.0, 0.0, 2.0, 1.0, -0.35),
+    wave(4.0, 6.0, 0.0, 4.0, 1.0, 0.35),
+    wave(4.0, 6.0, 0.0, 4.0, 1.0, -0.35),
+    wave(4.0, 6.0, 2.0, 6.0, 1.0, -0.35),
+    wave(4.0, 6.0, 4.0, 8.0, 1.0, 0.55),
+    wave(4.0, 6.0, 4.0, 8.0, 1.0, -0.55),
+    wave(0.0, 6.0, 0.0, 4.0, 1.0, 0.35),
+    wave(0.0, 6.0, 2.0, 6.0, 1.0, -0.35),
+    wave(0.0, 6.0, 4.0, 6.0, 1.0, -0.35),
+    wave(0.0, 6.0, 4.0, 8.0, 1.0, -0.55),
+    wave(4.0, 8.0, 0.0, 2.0, 1.0, -0.35),
+    wave(4.0, 8.0, 2.0, 4.0, 1.0, 0.35),
+    wave(4.0, 8.0, 4.0, 6.0, 1.0, 0.35),
+    wave(4.0, 8.0, 0.0, 6.0, 1.0, -0.35),
+    wave(4.0, 8.0, 0.0, 6.0, -1.0, 0.35),
+    wave(2.0, 6.0, 0.0, 6.0, -1.0, -0.55),
+    wave(2.0, 6.0, 0.0, 2.0, -1.0, -0.35),
+    wave(3.0, 5.0, 1.0, 3.0, 1.0, 0.35),
+    wave(3.0, 5.0, 1.0, 5.0, 1.0, -0.35),
+    wave(3.0, 5.0, 3.0, 7.0, 1.0, 0.55),
+    wave(3.0, 7.0, 1.0, 3.0, -1.0, 0.35),
+    wave(3.0, 7.0, 1.0, 7.0, 1.0, -0.55),
+    wave(3.0, 7.0, 5.0, 7.0, 1.0, -0.55),
+    wave(1.0, 7.0, 5.0, 7.0, 1.0, 0.55),
+    wave(5.0, 7.0, 1.0, 3.0, 1.0, -0.35)
+]
+
+@derive(Copy, Eq)
+pub struct Figure {
+    pub wave: Wave
+    pub tint: u32
+}
+
+/// Lines to write on, when nothing is spoken.
+pub const RULED: Figure = Figure { wave: Wave { n: 0.0, m: 7.0, p: 0.0, q: 7.0, symmetry: 0.0, second: 0.0 }, tint: 0xEFE8DA }
+/// No still lines, so no figure until there is a voice.
+pub const LOOSE: Figure = Figure { wave: Wave { n: 0.0, m: 0.0, p: 0.0, q: 0.0, symmetry: 0.0, second: 0.0 }, tint: 0xEFE8DA }
+
+/// The same name gives the same figure on every computer.
+pub fn figure(voice: str) -> Figure {
+    let folded = std.text.with_capacity(voice.len())
+    for c in voice.chars() { std.text.push_char(mut folded, std.text.fold_char(c)) }
+    let digest = blake2b_32(folded)
+    let which = (digest & 255).to_u64() % WAVES.len()
+    let tint = ((digest >> 8) & 255).to_u64() % TINTS.len()
+    Figure { wave: WAVES[which], tint: TINTS[tint] }
+}
+
+const BLAKE_IV: [u64; 8] = [
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179
+]
+
+const BLAKE_SIGMA: [[u8; 16]; 10] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0]
+]
+
+priv fn mix(mut v: [u64; 16], a: u64, b: u64, c: u64, d: u64, x: u64, y: u64) {
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(x)
+    v[d] = (v[d] ^ v[a]).rotate_right(32)
+    v[c] = v[c].wrapping_add(v[d])
+    v[b] = (v[b] ^ v[c]).rotate_right(24)
+    v[a] = v[a].wrapping_add(v[b]).wrapping_add(y)
+    v[d] = (v[d] ^ v[a]).rotate_right(16)
+    v[c] = v[c].wrapping_add(v[d])
+    v[b] = (v[b] ^ v[c]).rotate_right(63)
+}
+
+/// BLAKE2b with a digest of four bytes, the first in the lowest bits. It only picks a figure.
+priv fn blake2b_32(data: [u8]) -> u32 {
+    let h: [u64; 8] = BLAKE_IV
+    h[0] = h[0] ^ 0x01010000 ^ 4
+    let at: u64 = 0
+    loop {
+        let left = data.len() - at
+        let last = left <= 128
+        let take: u64 = if last { left } else { 128 }
+        let words: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        for i in 0..take {
+            words[i / 8] = words[i / 8] | (data[at + i].to_u64() << ((i % 8) * 8))
+        }
+        at += take
+        let v: [u64; 16] = [
+            h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
+            BLAKE_IV[0], BLAKE_IV[1], BLAKE_IV[2], BLAKE_IV[3],
+            BLAKE_IV[4] ^ at, BLAKE_IV[5], if last { ~BLAKE_IV[6] } else { BLAKE_IV[6] }, BLAKE_IV[7]
+        ]
+        for round in 0..12 {
+            let order = BLAKE_SIGMA[round % 10]
+            for i in 0..4 {
+                mix(mut v, i, i + 4, i + 8, i + 12, words[order[i * 2].to_u64()], words[order[i * 2 + 1].to_u64()])
+            }
+            for i in 0..4 {
+                mix(mut v, i, (i + 1) % 4 + 4, (i + 2) % 4 + 8, (i + 3) % 4 + 12,
+                    words[order[8 + i * 2].to_u64()], words[order[9 + i * 2].to_u64()])
+            }
+        }
+        for i in 0..8 { h[i] = h[i] ^ v[i] ^ v[i + 8] }
+        if last { break }
+    }
+    (h[0] & 0xFFFFFFFF).to_u32()
+}
+
+/// The colour of the sand. On silver it has to be dark to be seen.
+pub fn sand_ink(tint: u32, look: Finish) -> u32 {
+    if look.sand == 0.0 { return tint }
+    let r = ((tint >> 16) & 255).to_f32() / 255.0
+    let g = ((tint >> 8) & 255).to_f32() / 255.0
+    let b = (tint & 255).to_f32() / 255.0
+    let high = std.f32.max(r, std.f32.max(g, b))
+    let low = std.f32.min(r, std.f32.min(g, b))
+    let span = high - low
+    let middle = (high + low) / 2.0
+    let rich = if span == 0.0 { 0.0 } else if middle > 0.5 { span / (2.0 - high - low) } else { span / (high + low) }
+    let hue = if span == 0.0 { 0.0 }
+        else if high == r { std.f32.rem_euclid((g - b) / span, 6.0) }
+        else if high == g { (b - r) / span + 2.0 }
+        else { (r - g) / span + 4.0 }
+    let strong = rich * 0.8
+    let light = look.sand
+    let chroma = (1.0 - std.f32.abs(2.0 * light - 1.0)) * strong
+    let x = chroma * (1.0 - std.f32.abs(std.f32.rem_euclid(hue, 2.0) - 1.0))
+    let base = light - chroma / 2.0
+    let (r1, g1, b1): (f32, f32, f32) = if hue < 1.0 { (chroma, x, 0.0) }
+        else if hue < 2.0 { (x, chroma, 0.0) }
+        else if hue < 3.0 { (0.0, chroma, x) }
+        else if hue < 4.0 { (0.0, x, chroma) }
+        else if hue < 5.0 { (x, 0.0, chroma) }
+        else { (chroma, 0.0, x) }
+    (part(r1 + base) << 16) | (part(g1 + base) << 8) | part(b1 + base)
+}
+
+priv fn part(v: f32) -> u32 { std.f32.round(ui.clamp01(v) * 255.0).to_u32() }

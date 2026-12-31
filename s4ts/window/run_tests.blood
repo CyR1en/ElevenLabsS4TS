@@ -1,0 +1,91 @@
+namespace s4ts.window
+
+test "the tray offers what can be done now" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        assert a.tray_entries() == "1\t1\tOpen S4TS\n2\t1\tStart talking\n3\t0\tCancel\n4\t0\tPlay last line again\n\n5\t1\tSettings…\n6\t1\tQuit S4TS"
+        a.chosen_in_tray(2)
+        assert a.listening() && a.tray_entries().contains("2\t1\tStop talking\n3\t1\tCancel")
+        let job = a.control.session.job
+        a.chosen_in_tray(2)
+        a.hear(.Heard { job, audio: sound(), problem: "" })
+        assert a.tray_entries().contains("2\t0\tStart talking\n3\t1\tCancel")
+        a.chosen_in_tray(3)
+        assert !a.busy()
+        a.type_in(.Lines, "Hello")
+        a.handle(.SayIt)
+        let job = a.control.session.job
+        a.hear(.Synthesized { job, audio: sound(), problem: "" })
+        a.hear(.Played { job, problem: "" })
+        assert a.tray_entries().contains("4\t1\tPlay last line again")
+        a.chosen_in_tray(4)
+        assert a.replaying
+        a.chosen_in_tray(5)
+        assert a.page is .Settings
+    }
+}
+
+test "a shortcut that fails says why" {
+    for (code, part) in [(1i32, "allow Input Monitoring"), (2, "has no Ö key"), (3, "Another app is using"), (5, "Wayland"), (4, "aren't available")] { assert shortcut_trouble(code, "Ö").contains(part) }
+}
+
+test "a field that went away gives up the cursor" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        a.show(.Voices)
+        a.handle(.Focused { field: .Search, on: true })
+        assert !a.let_go() && a.focus is .Some(.Search)
+        a.show(.History)
+        assert a.let_go() && a.focus is .None && !a.let_go()
+        a.open_settings(.Shortcut)
+        a.handle(.Focused { field: .Bind, on: true })
+        assert !a.let_go()
+        a.open_section(.Text)
+        assert a.let_go() && a.focus is .None
+    }
+}
+
+test "a control that has no words explains itself" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        let under = ui.Id.root().child("all").child("shell").child("column").child("under")
+        let key = under.child("keys").child("sound")
+        assert !a.point_to(key, false) && a.timers.tip > 0 && a.tip is .None
+        std.sys.Clock.Test.advance(std.time.millis(700))
+        a.tick()
+        if a.tip is .Some(tip) { assert tip.text == "Microphone: System default\nPlays on: System default" } else { assert false }
+        // It goes when the pointer does, and doesn't come while a button is down.
+        assert a.point_to(ui.Id.none(), false) && a.tip is .None && a.timers.tip == 0
+        assert !a.point_to(under.child("voice").child("change"), true) && a.timers.tip == 0
+        assert a.tip_of(under.child("keys").child("talk")) == ""
+        a.show(.Voices)
+        a.voices.all = [voice("voice-of-ada-0001", "Ada - Calm"), voice("two", "Bo")]
+        a.voices.loaded = .Some("key")
+        a.voices.key = "key"
+        a.voices.loading = 0
+        a.voices_loaded()
+        assert a.tip_of(a.voice_row_id(0)) == "Ada\nCalm\nVoice ID voice-of-ada-0001" && a.tip_of(a.voice_row_id(1)) == "Bo\nVoice ID two"
+    }
+}
+
+test "a sound is saved under the name that was chosen" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        std.sys.Fs.make_dir_all("/out")?
+        a.save_sound_to(sound(), "mp3", "/out/one.MP3")
+        assert std.sys.Fs.read("/out/one.MP3")? == sound() && a.status() == ("Audio saved", false)
+        a.save_sound_to(sound(), "mp3", "/out/two")
+        assert std.sys.Fs.read("/out/two.mp3")? == sound() && a.question is .None
+        // The dialog didn't ask about this one.
+        std.sys.Fs.write("/out/three.mp3", std.bytes.of_str("old"))?
+        a.save_sound_to(sound(), "mp3", "/out/three")
+        if a.question is .Some(q) { assert q.text == "three.mp3 already exists. Replace it?" } else { assert false }
+        a.handle(.Answer { yes: false })
+        assert std.sys.Fs.read_text("/out/three.mp3")? == "old" && a.question is .None
+        a.save_sound_to(sound(), "mp3", "/out/three")
+        a.handle(.Answer { yes: true })
+        assert std.sys.Fs.read("/out/three.mp3")? == sound()
+        a.save_sound_to(sound(), "mp3", "/none/four.mp3")
+        assert a.status() == ("Could not save the audio file.", true)
+    }
+}

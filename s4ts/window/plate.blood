@@ -1,0 +1,135 @@
+namespace s4ts.window
+
+/// What the sand on the plate does: rest, listen, search for the words, form the voice, or speak.
+@derive(Copy, Eq)
+pub enum Mode { Idle, Record, Seek, Form, Play }
+
+/// How long the sand moves after the last change, in frames.
+const RESTS_AFTER: u64 = 120
+
+/// The plate with its sand, which lies right in the glass of the shell. A light behind it comes on
+/// with the microphone or a voice.
+pub struct Plate {
+    pub figure: s4ts.look.Figure = s4ts.look.RULED
+    pub mode: Mode = .Idle
+    pub picture: s4ts.look.Picture
+    /// Whether it moves by itself, and whether it has to be drawn again.
+    pub moving: bool = true
+    pub stale: bool = true
+    sand: s4ts.look.Sand
+    level: f32 = 0.0
+    /// How red the light is.
+    red: f32 = 0.0
+    tint: [f32; 3] = [0.9372549, 0.9098039, 0.85490197]
+    frame: u64 = 0
+}
+
+pub fn Plate.new(grains: u64) -> Plate {
+    let p = Plate { picture: s4ts.look.Picture.new(), sand: s4ts.look.Sand.new(grains) }
+    p.rest()
+    p
+}
+
+priv fn parts(rgb: u32) -> [f32; 3] {
+    [((rgb >> 16) & 255).to_f32() / 255.0, ((rgb >> 8) & 255).to_f32() / 255.0, (rgb & 255).to_f32() / 255.0]
+}
+
+priv fn whole(c: [f32; 3]) -> u32 {
+    let out: u32 = 0
+    for v in c { out = (out << 8) | std.f32.round(ui.clamp01(v) * 255.0).to_u32() }
+    out
+}
+
+/// Your own voice is quartz, and any other has its own colour.
+priv fn Plate.goal(p: Plate) -> [f32; 3] { parts(if p.mode is .Record | .Seek { s4ts.look.QUARTZ } else { p.figure.tint }) }
+
+priv fn Plate.wake(mut p: Plate) {
+    p.frame = 0
+    p.moving = true
+}
+
+pub fn Plate.show(mut p: Plate, figure: s4ts.look.Figure) {
+    if figure == p.figure { return }
+    p.figure = figure
+    p.wake()
+}
+
+pub fn Plate.turn(mut p: Plate, mode: Mode) {
+    if mode == p.mode { return }
+    p.mode = mode
+    p.wake()
+}
+
+/// Be where the sand would come to rest.
+pub fn Plate.rest(mut p: Plate) {
+    p.sand.settle(p.figure.wave)
+    p.tint = p.goal()
+    if p.mode is .Idle {
+        p.level = 0.0
+        p.red = 0.0
+        p.moving = false
+    }
+    p.stale = true
+}
+
+/// One frame. `loud` is the sound that there is now, and `still` asks for less motion.
+pub fn Plate.advance(mut p: Plate, loud: f32, still: bool) {
+    if !p.moving { return }
+    p.frame += 1
+    let heard = p.mode is .Record | .Play
+    let level = if heard { std.f32.min(loud, 1.0) } else { 0.0 }
+    // It rises with a syllable and falls more slowly, as sand would.
+    level = std.f32.max(level, if p.level > 0.01 { p.level * 0.88 } else { 0.0 })
+    if still {
+        // Then only the strength of the light changes, and only with a sound.
+        let red: f32 = if p.mode is .Record { 1.0 } else { 0.0 }
+        if !heard { level = 0.0 }
+        if p.frame == 1 { p.rest() }
+        if level != p.level || red != p.red { p.stale = true }
+        p.level = level
+        p.red = red
+        if !heard { p.moving = false }
+        return
+    }
+    p.level = level
+    p.red += ((if p.mode is .Record { 1.0 } else { 0.0 }) - p.red) * 0.25
+    let wave = p.figure.wave
+    let pull: f32 = 0.09
+    let shake: f32 = 0.0
+    match p.mode {
+        .Record => {
+            pull = 0.05
+            shake = 0.05 * std.f32.max(0.0, p.level - 0.25)
+        }
+        .Seek => {
+            // Sweep the plate through other notes while the words are worked out.
+            wave = s4ts.look.WAVES[(p.frame / 34 * 5) % s4ts.look.WAVES.len()]
+            pull = 0.13
+        }
+        .Form => pull = 0.07
+        .Play => {
+            pull = 0.16
+            shake = 0.022 * std.f32.max(0.0, p.level - 0.3)
+        }
+        .Idle => {}
+    }
+    if p.mode is .Seek | .Form { p.sand.scatter(0.012) } else if p.mode is .Idle && p.frame < 55 { p.sand.scatter(0.03) }
+    p.sand.step(wave, pull, shake)
+    let goal = p.goal()
+    for i in 0..3 { p.tint[i] = p.tint[i] + (goal[i] - p.tint[i]) * 0.09 }
+    if p.mode is .Idle && p.frame >= RESTS_AFTER { p.moving = false }
+    p.stale = true
+}
+
+/// Draw it on a square of so many pixels. `around` of them on each side are for the light.
+pub fn Plate.paint(mut p: Plate, side: u64, around: u64, grain: u64, look: s4ts.look.Finish, circle: bool) {
+    // Red while it listens, or the colour of the voice that speaks.
+    let voice = 0.3 * p.level * (1.0 - p.red)
+    let live = p.red * (0.34 + 0.3 * p.level)
+    let sum = voice + live
+    let (a, b) = (parts(p.figure.tint), parts(s4ts.look.TALLY))
+    let mix: [f32; 3] = [0.0, 0.0, 0.0]
+    if sum > 0.0 { for i in 0..3 { mix[i] = (a[i] * voice + b[i] * live) / sum } }
+    p.sand.draw(mut p.picture, side, around, grain, s4ts.look.sand_ink(whole(p.tint), look), .{ tint: whole(mix), strength: sum }, look.under(), circle)
+    p.stale = false
+}

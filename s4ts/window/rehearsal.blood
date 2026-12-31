@@ -1,0 +1,80 @@
+/// Drives the real window from a list of steps, to try it without a hand on the mouse. Each line is
+/// one step, such as "click 170 640", "type Hello", "key 13", "wait 200" or "shot /tmp/one.png".
+namespace s4ts.window
+
+priv fn number(words: Vec<str>, at: u64) -> i32 { if at < words.len() { (std.text.parse_i64(words[at]) ?? 0).to_i32() } else { 0 } }
+
+priv fn post(w: ui.Window, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost } { let _ = w.post_event(kind, mods, a, b) }
+
+/// Do the next step. Returns how long to wait after it, in milliseconds.
+fn Stage.rehearse(mut s: Stage, mut r: ui.app.Runner<Win, Msg>, step: str) -> u64 needs { Reach, s4ts.system.Desk, ui.WindowHost, std.sys.Stdio } {
+    let words = step.split(" ")
+    let rest = if words[0].len() < step.len() { step[words[0].len() + 1..step.len()] } else { "" }
+    let (x, y) = (number(words, 1) * 16, number(words, 2) * 16)
+    match words[0] {
+        "wait" => return number(words, 1).to_u64()
+        "move" => { let _ = r.with_window(.Main) { mut w => post(w, 3, 0, x, y) } }
+        "down" | "click" => { let _ = r.with_window(.Main) { mut w =>
+            post(w, 3, 0, x, y)
+            post(w, 4, 0, x, y)
+            if words[0] == "click" { post(w, 5, 0, x, y) }
+        } }
+        "up" => { let _ = r.with_window(.Main) { mut w => post(w, 5, 0, x, y) } }
+        "wheel" => { let _ = r.with_window(.Main) { mut w => post(w, 6, 0, 0, 0 - x) } }
+        "key" => { let _ = r.with_window(.Main) { mut w => post(w, 7, number(words, 2).to_u32(), number(words, 1), 0) } }
+        "type" => { let _ = r.with_window(.Main) { mut w => for c in rest.chars() {
+            let code: u32 = c
+            post(w, 8, 0, 0, code.to_i32())
+        } } }
+        // The numbers of what the system reports are in s4ts.h.
+        "event" => s.happened(mut r, number(words, 1).to_u64() | number(words, 2).to_u64() << 32)
+        "shot" => {
+            let done = false
+            let _ = r.with_window(if words.len() > 2 { Win.Over } else { Win.Main }) { mut w => done = w.screenshot(words[1]) }
+            if !done { std.sys.Stdio.eprintln("no picture ${words[1]}") }
+        }
+        "cue" => {
+            std.sys.Stdio.eprintln(step)
+            return 700
+        }
+        "open" => s.app.opened("$rest")
+        "pretend" => pretend(mut s.app)
+        "scene" => {
+            s.app.act(rest)
+            // Only for show: nobody listens or speaks.
+            s.app.control.jobs = []
+            s.app.control.microphone_jobs = []
+        }
+        "raise" => s.app.raise()
+        "hide" => s.app.shown = false
+        "quit" => s.app.handle(.Quit)
+        "say" => std.sys.Stdio.eprintln("$rest: ${s.app.told()}, pointer ${pointer(mut r)}")
+        _ => std.sys.Stdio.eprintln("unknown step $step")
+    }
+    30
+}
+
+priv fn pointer(mut r: ui.app.Runner<Win, Msg>) -> str needs { ui.WindowHost } {
+    let at = r.find_slot(.Main) ?? return "?"
+    let text = "?"
+    let leased = r.take_slot(at)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(at, move lw)
+        let scene = lw.session.scene
+        text = "${scene.eph.pointer_x} ${scene.eph.pointer_y}, over ${!scene.hovered().is_none()}, focus ${!scene.focused().is_none()}"
+    }
+    text
+}
+
+/// The state in one line.
+priv fn App.told(a: App) -> str {
+    let page = match a.page {
+        .History => "history"
+        .Voices => "voices"
+        .Settings => "settings ${a.section.title()}"
+    }
+    let (status, wrong) = a.status()
+    let focus = if a.focus is .Some(f) { "${f.key()} “${a.writing(f).text}”" } else { "none" }
+    let bar = if a.page is .History { a.past.bar } else if a.page is .Voices { a.voices.bar } else { a.prefs.bar }
+    "$page, focus $focus, menu ${a.menu is .Some(_)}, question ${a.question is .Some(_)}, doing “${a.doing}” ${a.working}, status “$status”${if wrong { "!" } else { "" }}, bar ${bar.y}/${bar.most}, clear ${a.clear}, shown ${a.shown}, ${a.width}×${a.height}, over ${a.overlay.shown}, tip “${if a.tip is .Some(t) { t.text.replace("\n", " / ") } else { "" }}”"
+}

@@ -1,0 +1,73 @@
+namespace s4ts
+
+/// The one in package.blood.
+const VERSION: str = "3.0.0"
+
+/// Say why there is no window, where nobody may see a terminal.
+priv fn refuse(text: str) -> u8 needs { s4ts.system.Desk, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("S4TS could not start. $text")
+    s4ts.system.Desk.alert("S4TS could not start", text)
+    1
+}
+
+priv fn open(root: str) -> u8 needs { s4ts.window.Outside } {
+    match s4ts.system.Desk.instance_start(root) {
+        0 => return 0  // Another copy has shown its window.
+        1 => {}
+        2 => return refuse("S4TS can't write to its settings folder, $root. Check its permissions and free disk space, then try again.")
+        3 => return refuse("S4TS is already open but isn't responding. Wait a moment and try again. If that doesn't help, quit S4TS or restart your computer.")
+        _ => return refuse("S4TS couldn't check for other open copies. Restart your computer, then try again.")
+    }
+    if s4ts.window.run(.{ places: s4ts.work.Places.find(root) }) { return 0 }
+    refuse("There is no display to show its window on.")
+}
+
+pub fn main() -> u8 {
+    let args: Vec<str> = []
+    provide { std.sys.Host } { args = std.os.args() }
+    let does = if args.is_empty() { "" } else { args[0].clone() }
+    if s4ts.cli.does(does) is .Some(_) {
+        provide { std.sys.Host, s4ts.system.Native, s4ts.system.Keys.Live, s4ts.system.Web.Live, s4ts.system.Whisper.Live } {
+            let code = try { s4ts.cli.run(args, s4ts.work.Places.find(s4ts.store.folder()?), s4ts.ears.Surroundings.new()) } catch {
+                s4ts.core.Trouble { message } => {
+                    std.sys.Stdio.eprintln("Error: $message")
+                    1
+                }
+            }
+            // Whisper's own farewell can crash after it used the graphics processor.
+            s4ts.system.Native.leave(code.to_i32())
+        }
+        return 0
+    }
+    if does == "--help" || does == "-h" || does == "--version" {
+        provide { std.sys.Host } { std.sys.Stdio.write_out(std.bytes.of_str(if does == "--version" { "S4TS $VERSION\n" } else { "${s4ts.cli.HELP}\n" })) ?? () }
+        return 0
+    }
+    if does == "--self-test" {
+        provide { std.sys.Host, ui.WindowHost, s4ts.system.Native, s4ts.system.Whisper.Live } {
+            let wrong = s4ts.window.self_test(s4ts.work.Places.find("/"), if args.len() > 1 { args[1].clone() } else { "" })
+            if wrong.is_empty() { std.sys.Stdio.write_out(std.bytes.of_str("S4TS self-test passed.\n")) ?? () } else { std.sys.Stdio.eprintln(wrong) }
+            s4ts.system.Native.leave(if wrong.is_empty() { 0 } else { 1 })
+        }
+        return 0
+    }
+    if does == "pictures" && args.len() > 1 {
+        provide { std.sys.Host, ui.WindowHost, s4ts.system.Native } {
+            for name in s4ts.window.pictures(args[1], s4ts.work.Places.find("/").fonts, args.contains("light"), 980.0, 720.0) { std.sys.Stdio.eprintln("no picture of $name") }
+        }
+        return 0
+    }
+    if does == "rehearse" && args.len() > 2 {
+        // Try the window below all others, with steps from a file and no keys.
+        provide { std.sys.Host, ui.WindowHost, s4ts.system.Native, s4ts.system.Desk, s4ts.window.NoHands, s4ts.window.NoKeys, s4ts.window.NoWeb, s4ts.system.Sound.Live, s4ts.system.Whisper.Live, s4ts.window.Ruler.Live, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.PoolTasks } {
+            let lines = std.sys.Fs.read_text(args[2]) ?? ""
+            let _ = s4ts.window.run(.{ places: s4ts.work.Places.find(args[1]), integrations: false, quiet: true, steps: lines.trim().split("\n") })
+        }
+        return 0
+    }
+    provide { std.sys.Host, ui.WindowHost, s4ts.system.Native, s4ts.system.Desk, s4ts.system.Hands.Live, s4ts.system.Keys.Live, s4ts.system.Web.Live, s4ts.system.Sound.Live, s4ts.system.Whisper.Live, s4ts.window.Ruler.Live, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.PoolTasks } {
+        let root = s4ts.store.folder() catch { s4ts.core.Trouble { message } => return refuse(message) }
+        std.sys.Fs.make_dir_all(root) ?? ()
+        open(root)
+    }
+}

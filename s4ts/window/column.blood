@@ -1,0 +1,141 @@
+namespace s4ts.window
+
+/// The left side: the plate, the voice in use, what happens, and the talk key.
+const COLUMN: f32 = 340.0
+
+/// The plate gives way on a short screen, before the words above the key do.
+pub fn App.plate_side(a: App) -> f32 { COLUMN - ui.clamp01((660.0 - a.height) / 232.0) * 232.0 }
+
+fn column(mut v: ui.View<Msg>, a: App, art: Art) {
+    let look = art.look
+    v.col("column", .{ w: .Fixed { pt: COLUMN }, h: .Fill }) { mut v =>
+        v.spacer("top", .Fill, .Fixed { pt: 24.0 })
+        v.row("plate", .{ w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+            v.image("sand", .{ w: a.plate_side(), h: a.plate_side() }, art.plate)
+            v.decorative()
+        }
+        let speaks = a.control.session.settings.speak
+        let title = if speaks { a.voice_title() } else { "Text only" }
+        let changes = title != NO_VOICE
+        v.col("under", .{ w: .Fill, h: .Fill, pad: ui.Insets { left: s4ts.look.EDGE, top: 0.0, right: s4ts.look.EDGE, bottom: s4ts.look.EDGE - s4ts.look.GAP } }) { mut v =>
+            v.row("voice", .{ w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, gap: 10.0, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("name", .{ w: .Fill, h: .Hug }) { mut v => elided(mut v, "words", title, "", 215.0, 27.0, s4ts.look.DISPLAY, look.ink) }
+                if changes { chip(mut v, a, art, "change", "Change", "Change voice", .Show { page: .Voices }) }
+            }
+            // It stays as high without words, as nothing below it may move.
+            v.row("about", .{ w: .Fill, h: .Fixed { pt: 19.0 }, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                let about = if !speaks { "Your words are written down, not spoken." }
+                    else if changes && service_of(a.control.session.settings) is .ElevenLabs { a.voice_about() } else { "" }
+                elided(mut v, "words", about, "", 296.0, 13.0, s4ts.look.MEDIUM, look.lit_ink)
+            }
+            v.spacer("gap", .Fill, .Fixed { pt: 10.0 })
+            v.col("now", .{ w: .Fill, h: .Fill, justify: .End, gap: 3.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => if a.working { doing(mut v, a, art) } else { resting(mut v, a, art) } }
+            v.spacer("above", .Fill, .Fixed { pt: 12.0 })
+            v.row("keys", .{ w: .Fill, h: .Fixed { pt: 54.0 }, gap: 10.0 }) { mut v =>
+                sound_key(mut v, a, art)
+                talk_key(mut v, a, art)
+            }
+        }
+    }
+}
+
+/// A small button right on the glass.
+priv fn chip(mut v: ui.View<Msg>, a: App, art: Art, key: str, text: str, name: str, move does: Msg) {
+    let look = art.look
+    let enabled = !a.busy()
+    let style = v.style(.{ bg: .Some(look.thin(look.ink, look.chip)), hover_bg: .Some(look.thin(look.ink, if enabled { look.chip * 1.6 } else { look.chip })), corners: .Capsule })
+    v.row(key, .{ w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v => words(mut v, "words", text, 13.0, s4ts.look.MEDIUM, look.ink) }
+    v.describe_label(name)
+    if enabled { v.on_click(move does) } else { v.describe(ui.DISABLED, "") }
+}
+
+/// What to know while nothing happens: a message or some advice, and where that leads.
+priv fn resting(mut v: ui.View<Msg>, a: App, art: Art) {
+    let look = art.look
+    let (text, wrong) = a.status()
+    if !text.is_empty() {
+        prose(mut v, "status", text, 13.0, if wrong { s4ts.look.STRONG } else { s4ts.look.MEDIUM }, if wrong { look.lit_warn } else { look.lit_ink })
+        v.describe_live_polite()
+    }
+    let again = !a.control.unheard.is_empty()
+    let offer = a.offer()
+    if again || offer is .Some(_) {
+        v.row("links", .{ w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+            // Beside a message about a newer recording, "again" alone would mean that one.
+            if again { link(mut v, "again", if a.control.older && !a.advising { "Try the earlier recording again" } else { "Try again" }, 14.0, s4ts.look.MEDIUM, look.ink, .TryAgain) }
+            if offer is .Some(o) { link(mut v, "fix", o.0, 14.0, s4ts.look.MEDIUM, look.ink, .Follow) }
+        }
+    }
+}
+
+/// What S4TS does right now, and the way to stop it.
+priv fn doing(mut v: ui.View<Msg>, a: App, art: Art) {
+    let look = art.look
+    if !a.wait.is_empty() { prose(mut v, "wait", a.wait, 13.0, s4ts.look.MEDIUM, look.lit_ink) }
+    v.row("stage", .{ w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+        v.row("words", .{ w: .Fill, h: .Hug }) { mut v => elided(mut v, "doing", a.doing, "", if a.time.is_empty() { 230.0 } else { 185.0 }, 14.0, s4ts.look.STRONG, look.ink) }
+        v.describe_live_polite()
+        if !a.time.is_empty() { words(mut v, "time", a.time, 13.0, s4ts.look.MEDIUM, look.lit_ink) }
+        link(mut v, "cancel", "Cancel", 14.0, s4ts.look.MEDIUM, look.ink, .Cancel)
+    }
+}
+
+/// Which microphone S4TS listens to, and where it plays.
+pub fn App.device(a: App, input: bool) -> str {
+    let c = a.control.session.settings.clone()
+    let id = if input { c.input_id } else { c.output_id }
+    if id.is_empty() { "System default" } else { s4ts.sound.device_name(id) }
+}
+
+priv fn sound_key(mut v: ui.View<Msg>, a: App, art: Art) {
+    let look = art.look
+    let enabled = !a.busy()
+    let from = v.scope_id().child("sound")
+    let icon = if s4ts.sound.is_cable(a.device(false)) { s4ts.look.Glyph.Call } else { s4ts.look.Glyph.Sound }
+    let style = v.style(.{ bg: .Some(look.thin(look.ink, 0.11)), hover_bg: .Some(look.thin(look.ink, if enabled { 0.17 } else { 0.11 })), pressed_bg: .Some(look.thin(look.ink, 0.2)), border_w: 1.0, border: .Some(look.thin(0xFFFFFF, look.key_lit * 0.6)), corners: .Capsule })
+    v.row("sound", .{ w: .Fixed { pt: 54.0 }, h: .Fixed { pt: 54.0 }, align: .Center, justify: .Center, style }) { mut v =>
+        v.image("icon", .{ w: 22.0, h: 22.0 }, art.icon(icon, if enabled { look.lit_ink } else { look.faint }, 22))
+        v.decorative()
+    }
+    v.describe_label("Sound. Microphone: ${a.device(true)}. Plays on: ${a.device(false)}")
+    if enabled { v.on_click(.Unfold { of: .Devices, from }) } else { v.describe(ui.DISABLED, "") }
+}
+
+/// One press lasts until it is let go, wherever the pointer is by then.
+priv fn talk_key(mut v: ui.View<Msg>, a: App, art: Art) {
+    let look = art.look
+    let key = a.talk_key()
+    let press = v.spring("press", if a.held { 1.0 } else { 0.0 }, motion.SETTLE)
+    // White is only just clear enough on the red, so that never gets lighter.
+    let (face, over, down, ink) = if key.live {
+        let red = s4ts.look.ink(s4ts.look.TALLY)
+        (red, red, ui.Color.over_srgb(red, s4ts.look.ink(s4ts.look.TALLY_LOW), 0.4), 0xFFFFFFu32)
+    } else if key.quiet { (look.thin(look.ink, 0.11), look.thin(look.ink, 0.17), look.thin(look.ink, 0.2), look.ink) }
+    else { (ui.Color.over_srgb(s4ts.look.ink(look.body), s4ts.look.ink(look.key), 0.93), s4ts.look.ink(look.key), ui.Color.over_srgb(s4ts.look.ink(look.key), s4ts.look.ink(look.key_low), 0.5), look.key_ink) }
+    let style = v.style(.{ bg: .Some(face), hover_bg: .Some(over), pressed_bg: .Some(down), border_w: 1.0, border: .Some(look.thin(0xFFFFFF, look.key_lit * 0.6)), radius: 14.0, squircle: true, scale: 1.0 - 0.012 * press })
+    v.row("talk", .{ w: .Fill, h: .Fixed { pt: 54.0 }, align: .Center, pad: ui.Insets.xy(17.0, 0.0), style }) { mut v =>
+        let font = type_of(16.0, s4ts.look.STRONG)
+        v.text_box("words", key.text, .Fill, .Hug, v.style(.{ color: .Some(s4ts.look.ink(ink)), font }))
+        // A long shortcut gets smaller, and one that is still too long is only in Settings.
+        let room = 240.0 - 34.0 - v.measure_text(key.text, font) - 10.0
+        let small: f32 = 0.0
+        if !key.keys.is_empty() { for size in [11.0f32, 12.0, 13.0] { if v.measure_text(key.keys, type_of(size, s4ts.look.MEDIUM)) <= room { small = size } } }
+        if small > 0.0 {
+            let faded = if key.quiet { s4ts.look.ink(ink) } else { ui.Color.over_srgb(face, s4ts.look.ink(ink), 0.72) }
+            v.text("keys", key.keys, v.style(.{ color: .Some(faded), font: type_of(small, s4ts.look.MEDIUM) }))
+            v.decorative()
+        }
+    }
+    v.describe_label(key.text)
+    if !key.keys.is_empty() { v.describe(0, "Shortcut: ${key.keys}") }
+    v.on_click(.Toggle)
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Up).with(.Cancel), held)
+}
+
+priv fn held(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, .. } => if button is .Left { .Send(.Press) } else { .Pass }
+        .Up { .. } | .Cancel => .Send(.Release)
+        _ => .Pass
+    }
+}

@@ -1,0 +1,32 @@
+/// The icons, drawn as lines and rasterised for the display they are on.
+namespace s4ts.look
+
+@derive(Copy, Eq, Hash)
+pub enum Glyph { Copy, Stop, Play, Voice, File, Sound, Call, Chevron, Retry, Plate, More, Done }
+
+priv fn lines(g: Glyph) -> str {
+    match g {
+        .Copy => r#"<rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15.500 5.500V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8.500a2 2 0 0 0 2 2h.5"/>"#
+        .Stop => r#"<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>"#
+        .Play => r#"<path d="M7.500 5v14l11-7Z" fill="currentColor"/>"#
+        .Voice => r#"<path d="M4 10.500v3M8 7.500v9M12 4v16M16 8.500v7M20 10.500v3"/>"#
+        .File => r#"<path d="M20 11.500l-8 8a5 5 0 0 1-7-7l8.500-8.500a3.400 3.400 0 0 1 4.800 4.800L9.800 17.300a1.700 1.700 0 0 1-2.400-2.400l7.600-7.600"/>"#
+        .Sound => r#"<path d="M4 9.500v5h3.200l4.800 4v-13l-4.800 4Z"/><path d="M15.500 9.200a4 4 0 0 1 0 5.600M18 6.500a7.800 7.800 0 0 1 0 11"/>"#
+        .Call => r#"<path d="M4 9.500v5h3.200l4.800 4v-13l-4.800 4Z"/><path d="M15 12h6M18.300 9.200 21 12l-2.700 2.800"/>"#
+        .Chevron => r#"<path d="m7 10 5 5 5-5"/>"#
+        .Retry => r#"<path d="M20 4v5.500h-5.500M20 9.500a8.300 8.300 0 1 0 .3 5"/>"#
+        .Plate => r#"<rect x="2.800" y="2.800" width="18.400" height="18.400" rx="4.500"/><path d="M12 6.2C13.8 6.2 14.3 7.5 15.4 8.6 16.5 9.7 17.8 10.2 17.8 12 17.8 13.8 16.5 14.3 15.4 15.4 14.3 16.5 13.8 17.8 12 17.8 10.2 17.8 9.7 16.5 8.6 15.4 7.5 14.3 6.2 13.8 6.2 12 6.2 10.2 7.5 9.7 8.6 8.6 9.7 7.5 10.2 6.2 12 6.2Z"/><circle cx="12" cy="12" r="1.300" fill="currentColor"/>"#
+        .More => r#"<path d="M5.500 12h.01M12 12h.01M18.500 12h.01" stroke-width="3"/>"#
+        .Done => r#"<path d="M4 12.500 9.500 18 20 6.500"/>"#
+    }
+}
+
+/// The icon in white, as straight RGBA. The window tints it.
+pub fn Glyph.pixels(g: Glyph, side: u64) -> Vec<u8> {
+    let head = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">"#
+    let body = lines(g).replace("currentColor", "white")
+    let surface = svg.render("${head}${body}</svg>", side, side) catch {
+        _ => return Vec.filled(side * side * 4, 0)
+    }
+    move surface.pixels
+}

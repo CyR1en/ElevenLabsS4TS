@@ -1,0 +1,414 @@
+namespace s4ts.window
+
+/// The writing in a field.
+pub fn App.writing(a: App, field: Field) -> Writing {
+    match field {
+        .Lines => a.fields.lines.clone()
+        .Past => a.fields.past.clone()
+        .Search => a.fields.search.clone()
+        .Connect => a.fields.connect.clone()
+        .Sixty => a.fields.sixty.clone()
+        .ElevenKey => a.fields.eleven_key.clone()
+        .SixtyKey => a.fields.sixty_key.clone()
+        .HexModel => a.fields.hex_model.clone()
+        .Language => a.fields.language.clone()
+        .Vocabulary => a.fields.vocabulary.clone()
+        .Rules | .Bind => a.fields.rules.clone()
+    }
+}
+
+/// Change the writing in a field.
+fn App.write(mut a: App, field: Field, change: |mut Writing| -> ()) {
+    match field {
+        .Lines => change(mut a.fields.lines)
+        .Past => change(mut a.fields.past)
+        .Search => change(mut a.fields.search)
+        .Connect => change(mut a.fields.connect)
+        .Sixty => change(mut a.fields.sixty)
+        .ElevenKey => change(mut a.fields.eleven_key)
+        .SixtyKey => change(mut a.fields.sixty_key)
+        .HexModel => change(mut a.fields.hex_model)
+        .Language => change(mut a.fields.language)
+        .Vocabulary => change(mut a.fields.vocabulary)
+        .Rules => change(mut a.fields.rules)
+        .Bind => {}
+    }
+}
+
+/// The text in a field changed.
+fn App.wrote(mut a: App, field: Field, before: str) needs { Reach } {
+    a.caret = true
+    if a.writing(field).text == before { return }
+    match field {
+        .Past => a.search_past()
+        .Search => {
+            a.voices.on = 0
+            a.filter_voices()
+        }
+        .Connect => a.forget_attempt(false)
+        .HexModel | .Language | .Vocabulary | .Rules => a.typed_setting()
+        _ => {}
+    }
+}
+
+/// Enter in a field with one line, or without Shift in the box to type in.
+priv fn App.entered(mut a: App, field: Field) needs { Reach } {
+    match field {
+        .Lines => a.say(a.fields.lines.text.clone(), true)
+        .Search => a.choose_found()
+        .Connect => a.connect()
+        .Sixty => a.use_sixty()
+        .ElevenKey => a.key_left(.ElevenLabs)
+        .SixtyKey => a.key_left(.SixtyDb)
+        .HexModel | .Language => a.apply(false)
+        .Vocabulary | .Rules => a.type_in(field, "\n")
+        _ => {}
+    }
+}
+
+pub fn App.type_in(mut a: App, field: Field, text: str) needs { Reach } {
+    let before = a.writing(field).text.clone()
+    a.write(field) { mut w => w.add(text) }
+    a.wrote(field, before)
+}
+
+priv fn App.key_in(mut a: App, field: Field, key: ui.KeyIn, mods: ui.Mods) needs { Reach } {
+    let before = a.writing(field).text.clone()
+    let host = a.host
+    let then = Then.Nothing
+    // Measuring needs the window, so this can't go through `write`.
+    match field {
+        .Lines => then = a.fields.lines.press(host, key, mods)
+        .Past => then = a.fields.past.press(host, key, mods)
+        .Search => then = a.fields.search.press(host, key, mods)
+        .Connect => then = a.fields.connect.press(host, key, mods)
+        .Sixty => then = a.fields.sixty.press(host, key, mods)
+        .ElevenKey => then = a.fields.eleven_key.press(host, key, mods)
+        .SixtyKey => then = a.fields.sixty_key.press(host, key, mods)
+        .HexModel => then = a.fields.hex_model.press(host, key, mods)
+        .Language => then = a.fields.language.press(host, key, mods)
+        .Vocabulary => then = a.fields.vocabulary.press(host, key, mods)
+        .Rules => then = a.fields.rules.press(host, key, mods)
+        .Bind => {}
+    }
+    match then {
+        .Enter => a.entered(field)
+        .Copy | .Cut => {
+            let text = a.writing(field).copied()
+            if !text.is_empty() && s4ts.system.Hands.copy(text) && then is .Cut { a.write(field) { mut w => w.cut() } }
+        }
+        .Paste => a.wish(.Paste { field })
+        .Nothing => {}
+    }
+    a.wrote(field, before)
+}
+
+/// A combination as the window sees it, where the system doesn't tell more about its keys.
+priv fn chord_of(key: ui.KeyIn, mods: ui.Mods) -> Option<s4ts.core.Chord> {
+    let name = match key {
+        .Space => "Space"
+        .Enter => "Return"
+        .Backspace => "Backspace"
+        .Delete => "Del"
+        .Home => "Home"
+        .End => "End"
+        .PageUp => "PgUp"
+        .PageDown => "PgDown"
+        .Left => "Left"
+        .Right => "Right"
+        .Up => "Up"
+        .Down => "Down"
+        .F { n } => "F$n"
+        .Char { ch } => {
+            let c = std.text.Char.check(ch) ?? return .None
+            let text = ""
+            std.text.push_char(mut text, c)
+            text.upper()
+        }
+        _ => return .None
+    }
+    let modifiers = 0u32
+    // The window calls the Ctrl key of other computers Command, and their Windows key Control.
+    let mac = std.os.target() is .MacOs
+    for (held, bit) in [(mods.cmd, if mac { s4ts.core.COMMAND } else { s4ts.core.CONTROL }), (mods.ctrl, if mac { s4ts.core.CONTROL } else { s4ts.core.COMMAND }), (mods.opt, s4ts.core.OPTION), (mods.shift, s4ts.core.SHIFT)] { if held { modifiers |= bit } }
+    .Some(.{ modifiers, key: name })
+}
+
+priv fn App.point_at(mut a: App, field: Field, x: f32, y: f32, clicks: u32, extend: bool) needs { Reach } {
+    let host = a.host
+    match field {
+        .Lines => a.fields.lines.point(host, x, y, clicks, extend)
+        .Past => a.fields.past.point(host, x, y, clicks, extend)
+        .Search => a.fields.search.point(host, x, y, clicks, extend)
+        .Connect => a.fields.connect.point(host, x, y, clicks, extend)
+        .Sixty => a.fields.sixty.point(host, x, y, clicks, extend)
+        .ElevenKey => a.fields.eleven_key.point(host, x, y, clicks, extend)
+        .SixtyKey => a.fields.sixty_key.point(host, x, y, clicks, extend)
+        .HexModel => a.fields.hex_model.point(host, x, y, clicks, extend)
+        .Language => a.fields.language.point(host, x, y, clicks, extend)
+        .Vocabulary => a.fields.vocabulary.point(host, x, y, clicks, extend)
+        .Rules => a.fields.rules.point(host, x, y, clicks, extend)
+        .Bind => {}
+    }
+    a.caret = true
+}
+
+priv fn App.focus_on(mut a: App, field: Field, on: bool) needs { Reach } {
+    let was = a.focus
+    if on { a.focus = .Some(field) } else if a.focus == .Some(field) { a.focus = .None }
+    if a.focus == was { return }
+    a.caret = true
+    if field is .Bind { return a.hold_binding(on) }
+    if on { return }
+    // Nothing is over yet if a job took the cursor, or another app.
+    if a.busy() || !a.focused { return }
+    match field {
+        .ElevenKey => a.key_left(.ElevenLabs)
+        .SixtyKey => a.key_left(.SixtyDb)
+        .HexModel | .Language | .Vocabulary | .Rules => a.apply(false)
+        _ => {}
+    }
+}
+
+// Menus
+
+/// What a menu offers.
+priv fn App.items(a: App, of: MenuOf) -> Vec<Item> {
+    let c = a.control.session.settings.clone()
+    let out: Vec<Item> = []
+    match of {
+        .Devices => {
+            for (input, title, chosen) in [(true, "Microphone", c.input_id.clone()), (false, "Plays on", c.output_id.clone())] {
+                let found = if input { a.prefs.inputs.clone() } else { a.prefs.outputs.clone() ?? [] }
+                if found.is_empty() { continue }
+                out.push(.{ title: title.clone(), kind: .Heading, enabled: false })
+                out.push(.{ title: "System default", kind: if chosen.is_empty() { .Chosen } else { .Act }, does: .Device { input, id: "" } })
+                let there = chosen.is_empty()
+                for d in found {
+                    if d.id == chosen { there = true }
+                    out.push(.{ title: d.label.clone(), kind: if d.id == chosen { .Chosen } else { .Act }, does: .Device { input, id: d.id.clone() } })
+                }
+                if !there { out.push(.{ title: "${s4ts.sound.device_name(chosen)} (not connected)", kind: .Chosen, does: .Device { input, id: chosen.clone() } }) }
+                out.push(.{ kind: .Rule, enabled: false })
+            }
+            out.push(.{ title: "Use in a call or game…", does: .Settings { section: .Calls } })
+        }
+        .Past => {
+            out.push(.{ title: "How long to keep history…", does: .Settings { section: .Text } })
+            out.push(.{ title: "Clear history…", enabled: a.past.any, does: .ClearPast })
+        }
+        .Line { id } => {
+            let sound = false
+            for l in a.past.lines { if l.id == id && l.day.is_empty() { sound = l.sound } }
+            if c.speak { out.push(.{ title: "Edit and say again", does: .Reuse { id } }) }
+            out.push(.{ title: "Save audio…", enabled: sound, does: .Save { id } })
+            out.push(.{ title: "Delete", enabled: id != 0, does: .Delete { id } })
+        }
+        .Values { choice } => {
+            let now = choice.of(a.prefs.edits)
+            for one in choice.options() {
+                let does = if choice is .HistoryDays { Msg.Set { choice, value: one.value.clone() } } else { Msg.Set { choice, value: one.value.clone() } }
+                out.push(.{ title: one.title.clone(), kind: if one.value == now { .Chosen } else { .Act }, does: move does })
+            }
+        }
+    }
+    out
+}
+
+fn App.unfold(mut a: App, of: MenuOf, from: ui.Id) {
+    let items = a.items(of)
+    let on = items.len()
+    // The keys start at what is chosen.
+    if of is .Values { .. } { for i in 0..items.len() { if items[i].kind is .Chosen { on = i } } }
+    a.menu = .Some(.{ of, items, from, on })
+}
+
+priv fn App.step_menu(mut a: App, down: bool) {
+    let menu = a.menu.clone() ?? return
+    let count = menu.items.len()
+    let at = menu.on
+    for _ in 0..count {
+        at = if down { if at + 1 >= count { 0 } else { at + 1 } } else if at == 0 || at >= count { count - 1 } else { at - 1 }
+        if menu.items[at].enabled { break }
+    }
+    a.menu = .Some(.{ on: at, ..menu })
+}
+
+priv fn App.choose_item(mut a: App, at: u64) needs { Reach } {
+    let menu = a.menu.clone() ?? return
+    if at >= menu.items.len() || !menu.items[at].enabled { return }
+    a.menu = .None
+    a.handle(menu.items[at].does.clone())
+}
+
+/// Escape closes what is on top, then stops what goes on.
+priv fn App.escape(mut a: App) needs { Reach } {
+    if a.question is .Some(_) { a.question = .None }
+    else if a.menu is .Some(_) { a.menu = .None }
+    else if a.focus == .Some(.Bind) { a.wish(.Focus { field: .None }) }
+    else {
+        a.stop_sample()
+        a.cancel()
+    }
+}
+
+/// Do what a message says. This is the only way that the window changes anything.
+pub fn App.handle(mut a: App, move msg: Msg) needs { Reach } {
+    match msg {
+        .Nothing | .Woken | .Frame => {}
+        .Blink => a.caret = !a.caret
+        .Resized { width, height, focused } => {
+            a.width = width
+            a.height = height
+            if focused && !a.focused { a.returned() }
+            a.focused = focused
+        }
+        .Grab => {
+            a.wish(.Focus { field: .None })  // Clicking an empty area leaves a field.
+            a.wish(.Drag)
+        }
+        .Show { page } => a.show(page)
+        .Settings { section } => a.open_settings(section)
+        .Preferences => {
+            a.raise()
+            a.show(.Settings)
+        }
+        .Escape => a.escape()
+        .Close => a.close()
+        .Closed => if s4ts.system.Hands.quits() { a.leave() } else { a.close() }
+        .Quit => a.leave()
+
+        .Press => a.press()
+        .Release => a.release()
+        .Toggle => a.toggle(.Button)
+        .Cancel => a.cancel()
+        .TryAgain => a.try_again()
+        .Follow => if a.offer() is .Some(o) { a.open_settings(o.1) }
+
+        .Focused { field, on } => a.focus_on(field, on)
+        .Key { field, key, mods } => if field is .Bind { if chord_of(key, mods) is .Some(c) { a.bound(.Some(c.clone())) } } else { a.key_in(field, key, mods) }
+        .Text { field, text } => a.type_in(field, text)
+        .Composing { field, text } => a.write(field) { mut w => w.compose(text) }
+        .Point { field, x, y, clicks, extend } => {
+            a.dragged = if clicks < 2 { .Some(field) } else { .None }
+            a.point_at(field, x, y, clicks, extend)
+        }
+        .Dropped => a.dragged = .None
+        .Clear { field } => {
+            if field is .Bind { return a.bound(.None) }
+            let before = a.writing(field).text.clone()
+            a.write(field) { mut w => w.replace("") }
+            a.wrote(field, before)
+        }
+        .SayIt => a.say(a.fields.lines.text.clone(), true)
+        .Open => a.open_recording()
+
+        .Unfold { of, from } => {
+            if of is .Devices { a.ask_devices(from) } else { a.unfold(of, from) }
+        }
+        .Fold => a.menu = .None
+        .Choose { index } => a.choose_item(index)
+        .Hover { index } => if a.menu is .Some(m) { a.menu = .Some(.{ on: index, ..m.clone() }) }
+        .Step { down } => a.step_menu(down)
+        .Pick => if a.menu is .Some(m) { a.choose_item(m.on) }
+        .Answer { yes } => {
+            let asked = a.question.clone() ?? return
+            a.question = .None
+            if yes { a.handle(asked.does.clone()) }
+        }
+        .Other => if a.question is .Some(q) { a.question = .Some(.{ on: !q.on, ..q.clone() }) }
+
+        .Listen { id } => a.listen_again(id)
+        .Copy { id } => if a.line_of(id) is .Some(line) { a.copy_text(line.text) }
+        .Reuse { id } => a.reuse(id)
+        .Save { id } => a.save_sound(id)
+        .Delete { id } => a.delete_line(id)
+        .Unshorten { id } => a.unshorten(id)
+        .ClearPast => a.question = .Some(.{ title: "Clear history", text: "Delete everything in History, including saved copies?", action: "Clear history", does: .PastCleared })
+        .PastCleared => a.clear_past()
+
+        .UseVoice { id } => a.choose_voice(id)
+        .Sample { id } => a.play_sample(id)
+        .Reload => a.reload_voices()
+        .Connect => a.connect()
+        .SaveAnyway => a.use_key(a.fields.connect.trimmed())
+        .KeepKey => a.keep_key()
+        .ChangeKey => a.change_key()
+        .GetKey => a.wish(.Visit { url: KEYS_PAGE })
+        .UseSixty => a.use_sixty()
+        .TextOnly { on } => {
+            a.stop_sample()
+            a.save(.{ speak: !on, ..a.settings() })
+        }
+        .Along { by } => {
+            let last = a.voices.rows.len().to_i64() - 1
+            if last < 0 { return }
+            a.voices.on = std.num.max(0, std.num.min(last, a.voices.on.to_i64() + by)).to_u64()
+            a.wish(.Reveal { row: a.voices.on })
+        }
+        .Roam { to } => {
+            let last = a.voices.rows.len().to_i64() - 1
+            if last < 0 { return }
+            a.voices.on = std.num.max(0, std.num.min(last, to)).to_u64()
+            a.wish(.Reveal { row: a.voices.on })
+            a.wish(.Row { at: a.voices.on })
+        }
+        .Beyond { down } => a.wish(if down { Wish.Foot } else { Wish.Focus { field: .Some(.Search) } })
+
+        .Set { choice, value } => if choice is .HistoryDays { a.set_history(value) } else { a.change(choice, value) }
+        .SetHistory { days } => a.change(.HistoryDays, days)
+        .Slide { amount, value } => {
+            amount.put(mut a.prefs.edits, value)
+            a.timers.typed = soon(TYPING)
+        }
+        .Slid => a.apply(false)
+        .Turn { what, on } => {
+            a.note("", false)
+            what.put(mut a.prefs.edits, on)
+            a.apply(false)
+        }
+        .Device { input, id } => a.save(if input { .{ input_id: id, ..a.settings() } } else { .{ output_id: id, ..a.settings() } })
+        .RemoveKey { service } => a.ask_remove_key(service)
+        .KeyRemoved { service } => a.remove_key(service)
+        .Download => a.prepare_whisper()
+        .Allow { paste } => a.wish(.Allow { paste })
+        .Cable => a.get_cable()
+        .UseCable => {
+            let (id, _) = a.cable()
+            a.play_on(id)
+        }
+        .MySpeakers => a.play_on("")
+        .Import => a.wish(.Browse { old_settings: true })
+        .Replace => if a.saving.clone() is .Some(s) { a.write_sound(s.audio, s.path) }
+    }
+}
+
+/// The window is in front again. What was installed meanwhile should be noticed.
+priv fn App.returned(mut a: App) needs { Reach } {
+    a.look_again()
+    if a.lost_cable() { a.check_cable() }
+    if !a.busy() && a.control.session.settings.recognizer == "hex" {
+        let before = a.hex
+        a.find_hex()
+        if a.hex != before { a.tell("", false) }
+    }
+}
+
+/// Read what S4TS keeps, and look around. The keys come later, as the system may ask first.
+pub fn App.start(mut a: App, problem: str) needs { Reach } {
+    a.picked = s4ts.store.read_note(a.root(), "picked-voice")
+    a.fill_fields()
+    a.find_hex()
+    a.find_models()
+    a.sync_voices()
+    a.refigure()
+    a.plate.rest()
+    a.small.rest()
+    a.load_past()
+    a.timers.expire = soon(3600000)
+    a.timers.keys = soon(1000)
+    a.control.jobs.push(.ReadKeys { environment: .{ elevenlabs: a.environment.elevenlabs.clone(), sixtydb: a.environment.sixtydb.clone() } })
+    if !a.control.session.settings.output_id.is_empty() { a.control.jobs.push(.KeepCable { device: a.control.session.settings.output_id.clone() }) }
+    if a.integrations { a.bind() }
+    if !problem.is_empty() { a.tell(problem, true) }
+}

@@ -1,0 +1,99 @@
+/// One job on a file or some text, without the window.
+namespace s4ts.cli
+
+@derive(Copy, Eq)
+pub enum Does { Transcribe, Process, Speak }
+
+/// What the command line asks for.
+pub struct Order {
+    pub does: Does
+    /// The recording, or the text to speak.
+    pub what: str = ""
+    pub output: str = ""
+    /// Blank is the one in the settings.
+    pub recognizer: str = ""
+    pub voice_id: str = ""
+    /// Another file with settings than the app's.
+    pub settings: str = ""
+    pub json: bool = false
+}
+
+/// A command line that makes no sense.
+pub struct Misuse { pub message: str }
+
+pub const HELP: str = r#"Transcribe and generate speech with the settings and API keys of the S4TS app.
+
+  s4ts transcribe FILE                  turn a WAV or MP3 recording into text
+  s4ts process FILE --output SPEECH     transcribe a recording, then speak the text
+  s4ts speak TEXT --output SPEECH       turn text into speech
+
+  --output SPEECH      a new .mp3 file, or .wav if the voice provider is 60dB
+  --recognizer NAME    whisper, hex or elevenlabs
+  --voice-id ID        a voice of the provider chosen in the settings
+  --settings PATH      use this settings file instead of the app's
+  --json               print transcript and output details as JSON
+
+Without a command, S4TS opens its window."#
+
+priv fn misuse(message: str) -> Misuse { Misuse { message: message.clone() } }
+
+/// Which command this is, if it is one.
+pub fn does(word: str) -> Option<Does> {
+    match word {
+        "transcribe" => .Some(.Transcribe)
+        "process" => .Some(.Process)
+        "speak" => .Some(.Speak)
+        _ => .None
+    }
+}
+
+/// Read the words after the program's name.
+pub fn read_order(args: Vec<str>) -> Order fails { Misuse } {
+    let what_to_do = does(if args.is_empty() { "" } else { args[0] })
+    let verb = what_to_do ?? { fail misuse("Choose transcribe, process or speak.") }
+    let order = Order { does: verb }
+    let given = false
+    let plain = false
+    let at: u64 = 1
+    while at < args.len() {
+        let word = args[at].clone()
+        at += 1
+        if plain || !word.starts_with("-") || word == "-" {
+            if given { fail misuse("There is one word too many: $word. Put text with spaces in quotes.") }
+            order.what = word
+            given = true
+            continue
+        }
+        if word == "--" {
+            plain = true
+            continue
+        }
+        if word == "--json" {
+            order.json = true
+            continue
+        }
+        let cut = word.find("=") ?? word.len()
+        let name = word[0..cut]
+        let hears = !(verb is .Speak)
+        let speaks = !(verb is .Transcribe)
+        if !(name == "--settings" || name == "--output" && speaks || name == "--voice-id" && speaks || name == "--recognizer" && hears) { fail misuse("${args[0]} has no option $name.") }
+        let value = ""
+        if cut < word.len() { value = "${word[cut + 1..word.len()]}" } else {
+            if at == args.len() { fail misuse("$name needs a value.") }
+            value = args[at].clone()
+            at += 1
+        }
+        match name {
+            "--settings" => order.settings = value
+            "--output" => order.output = value
+            "--voice-id" => order.voice_id = value
+            _ => {
+                if value != "whisper" && value != "hex" && value != "elevenlabs" { fail misuse("--recognizer takes whisper, hex or elevenlabs.") }
+                order.recognizer = value
+            }
+        }
+    }
+    if !given { fail misuse(if verb is .Speak { "Which text?" } else { "Which recording?" }) }
+    if order.output.is_empty() && !(verb is .Transcribe) { fail misuse("${args[0]} needs --output for the speech.") }
+    order
+}

@@ -1,0 +1,307 @@
+namespace s4ts.window
+
+/// The most sound that is kept to be heard again, in bytes. It is never saved.
+const MOST_SOUND: u64 = 134217728
+/// How many letters of a line are shown at first.
+const LONG: u64 = 420
+/// The numbers of lines that history doesn't know start here.
+const UNUSED: u64 = 1099511627776
+
+struct Clip { id: u64, audio: Vec<u8>, voice: str }
+
+/// The line that is being said now, before history records it.
+struct Pending { at: u64, text: str, original: str, voice: str, note: str }
+
+/// What the list shows: a day, or a line.
+pub struct Line {
+    pub day: str = ""
+    /// Zero is the line that is being said now.
+    pub id: u64 = 0
+    pub text: str = ""
+    /// What was heard, if that is something else.
+    pub original: str = ""
+    pub voice: str = ""
+    pub clock: str = ""
+    pub note: str = ""
+    /// Whether it can be heard again without another request.
+    pub sound: bool = false
+    /// Whether there is more of it than the list shows.
+    pub cut: bool = false
+}
+
+/// What was said so far, as the page shows it.
+pub struct Past {
+    pub lines: Vec<Line> = []
+    /// Whether there is anything to search or to clear.
+    pub any: bool = false
+    /// Where the list is, and whether it shows its newest line.
+    pub bar: Bar = Bar {}
+    pub at_end: bool = true
+    clips: Vec<Clip> = []
+    /// Heard, but nothing was left to say. Only kept until S4TS quits.
+    unused: Vec<s4ts.core.Entry> = []
+    pending: Option<Pending> = .None
+    whole: Vec<u64> = []
+    searching: bool = false
+    /// Where the list was before a search. None is the newest line.
+    place: Option<f32> = .None
+}
+
+fn App.now(_a: App) -> u64 needs { std.sys.Clock } { s4ts.work.seconds(std.sys.Clock.wall()) }
+
+/// Read the saved history, if it is kept.
+pub fn App.load_past(mut a: App) needs { Reach } {
+    let problem = try { a.log.load(mut a.control.session.history, a.now())?; "" } catch { s4ts.core.Trouble { message } => message.clone() }
+    a.relist()
+    if !problem.is_empty() { a.past_problem(problem) }
+}
+
+/// Write history, and say if that fails.
+priv fn App.save_past(mut a: App) needs { Reach } {
+    let problem = try { a.log.save(a.control.session.history)?; "" } catch { s4ts.core.Trouble { message } => message.clone() }
+    if !problem.is_empty() { a.past_problem(problem) }
+}
+
+priv fn App.past_problem(mut a: App, text: str) needs { Reach } {
+    a.unsaved = text.clone()
+    a.tell(text, true)
+}
+
+/// The newest line that can be heard again.
+pub fn App.latest(a: App) -> u64 {
+    for e in a.control.session.history.entries { for c in a.past.clips { if c.id == e.id { return e.id } } }
+    0
+}
+
+/// Forget the sound of lines that are gone, and of the oldest if there is too much.
+fn App.trim_sound(mut a: App) {
+    let kept: Vec<u64> = []
+    for e in a.control.session.history.entries { kept.push(e.id) }
+    a.past.clips.retain { c => kept.contains(c.id) }
+    let sum: u64 = 0
+    for c in a.past.clips { sum += c.audio.len() }
+    while sum > MOST_SOUND && !a.past.clips.is_empty() {
+        sum -= a.past.clips[0].audio.len()
+        let _ = a.past.clips.remove(0) ?? return
+    }
+}
+
+/// History has the line that was just said. Keep its sound, if there is any.
+fn App.said(mut a: App, clip: Vec<u8>) needs { Reach } {
+    let follow = a.past.pending is .None || a.past.searching || a.past.at_end
+    a.past.pending = .None
+    a.stop_search()
+    if !a.control.session.history.entries.is_empty() {
+        let newest = a.control.session.history.entries[0].clone()
+        a.past.clips.retain { c => c.id != newest.id }
+        if !clip.is_empty() { a.past.clips.push(.{ id: newest.id, audio: clip.clone(), voice: newest.voice.clone() }) }
+    }
+    a.trim_sound()
+    a.relist()
+    if follow { a.wish(.Scroll { to: .None }) }
+    a.save_past()
+}
+
+/// Keep words that no step could use. They aren't recorded.
+fn App.said_unused(mut a: App, text: str) needs { Reach } {
+    a.past.pending = .None
+    let id = UNUSED + (if a.past.unused.is_empty() { 0 } else { a.past.unused[a.past.unused.len() - 1].id + 1 - UNUSED })
+    a.past.unused.push(.{ id, at: a.now(), text: text.clone() })
+    a.stop_search()
+    a.relist()
+    a.wish(.Scroll { to: .None })
+}
+
+fn App.saying(mut a: App, text: str, original: str, voice: str, note: str) needs { Reach } {
+    let follow = a.past.pending is .None || a.past.at_end
+    a.past.pending = .Some(.{ at: a.now(), text: text.clone(), original: original.clone(), voice: voice.clone(), note: note.clone() })
+    a.relist()
+    if follow { a.wish(.Scroll { to: .None }) }
+}
+
+/// What happens to that line now.
+fn App.still_saying(mut a: App, note: str) needs { Reach } {
+    let line = a.past.pending.clone() ?? return
+    a.past.pending = .Some(.{ note: note.clone(), ..line })
+    a.relist()
+}
+
+fn App.unsaid(mut a: App) needs { Reach } {
+    if a.past.pending is .None { return }
+    a.past.pending = .None
+    a.relist()
+}
+
+/// The search field changed.
+fn App.search_past(mut a: App) needs { Reach } {
+    let query = !a.fields.past.trimmed().is_empty()
+    if query && !a.past.searching { a.past.place = if a.past.at_end { .None } else { .Some(a.past.bar.y) } }
+    a.past.searching = query
+    a.relist()
+    a.wish(.Scroll { to: if query { .None } else { a.past.place } })
+}
+
+priv fn App.stop_search(mut a: App) {
+    a.past.searching = false
+    a.fields.past.set("")
+}
+
+priv fn cut_short(text: str) -> str { if std.text.char_count(text) <= LONG { text.clone() } else { "${s4ts.core.beginning(text, LONG).trim_end()}…" } }
+
+/// The day of a line, by the calendar here.
+priv fn day_of(at: u64) -> str needs { s4ts.system.Native } {
+    let seconds = at.to_i64()
+    match s4ts.system.Native.days_ago(seconds) {
+        0 => "Today"
+        1 => "Yesterday"
+        _ => s4ts.system.take_text(s4ts.system.Native.moment(seconds, true))
+    }
+}
+
+/// Make the list anew from what there is.
+fn App.relist(mut a: App) needs { Reach } {
+    let query = a.fields.past.trimmed()
+    let want = s4ts.core.fold(query)
+    let entries = if query.is_empty() { a.control.session.history.entries.clone() } else { a.control.session.history.search(query) }
+    entries.reverse()
+    // Lines that nobody recorded go in between, where they belong.
+    for u in a.past.unused {
+        if !want.is_empty() && !s4ts.core.fold(u.text).contains(want) { continue }
+        let at = entries.len()
+        while at > 0 && entries[at - 1].at > u.at { at -= 1 }
+        entries.insert(at, u.clone()) ?? ()
+    }
+    let lines: Vec<Line> = []
+    let day = ""
+    for e in entries {
+        let line = Line {
+            id: e.id
+            text: e.text.clone()
+            original: if e.original == e.text { "" } else { e.original.clone() }
+            voice: e.voice.clone()
+            clock: s4ts.system.take_text(s4ts.system.Native.moment(e.at.to_i64(), false))
+            note: if e.incomplete { "Stopped before it finished" } else if e.id >= UNUSED { "Not used" } else { "" }
+        }
+        for c in a.past.clips { if c.id == e.id { line.sound = true } }
+        a.add_line(mut lines, mut day, e.at, move line)
+    }
+    if a.past.pending is .Some(p) && query.is_empty() {
+        a.add_line(mut lines, mut day, p.at, .{ text: p.text.clone(), original: if p.original == p.text { "" } else { p.original.clone() }, voice: p.voice.clone(), note: p.note.clone() })
+    }
+    a.past.lines = move lines
+    a.past.any = !a.control.session.history.entries.is_empty() || !a.past.unused.is_empty() || a.log.is_closed()
+}
+
+priv fn App.add_line(a: App, mut lines: Vec<Line>, mut day: str, at: u64, move line: Line) needs { s4ts.system.Native } {
+    let today = day_of(at)
+    if today != day {
+        lines.push(.{ day: today.clone() })
+        day = today
+    }
+    if !a.past.whole.contains(line.id) {
+        line.cut = std.text.char_count(line.text) > LONG || std.text.char_count(line.original) > LONG
+        line.text = cut_short(line.text)
+        line.original = cut_short(line.original)
+    }
+    lines.push(move line)
+}
+
+/// All of a line's text, and its voice.
+fn App.line_of(a: App, id: u64) -> Option<s4ts.core.Entry> {
+    for e in a.control.session.history.entries { if e.id == id { return .Some(e.clone()) } }
+    for e in a.past.unused { if e.id == id { return .Some(e.clone()) } }
+    if a.past.pending is .Some(p) && id == 0 { return .Some(.{ at: p.at, text: p.text.clone(), voice: p.voice.clone() }) }
+    .None
+}
+
+/// Hear a line again. Playing its sound is free, and saying it anew is not.
+fn App.listen_again(mut a: App, id: u64) needs { Reach } {
+    if a.busy() { return }
+    for c in a.past.clips {
+        if c.id == id {
+            let (audio, voice) = (c.audio.clone(), c.voice.clone())
+            a.quieten()
+            a.heard = voice
+            a.ask(.Replay { clip: move audio })
+            return
+        }
+    }
+    let line = a.line_of(id) ?? return
+    a.say(line.text, false)
+}
+
+fn App.save_sound(mut a: App, id: u64) {
+    for c in a.past.clips {
+        if c.id == id {
+            let suffix = if c.audio.len() > 4 && c.audio[0] == 82 && c.audio[1] == 73 && c.audio[2] == 70 && c.audio[3] == 70 { "wav" } else { "mp3" }
+            let audio = c.audio.clone()
+            a.wish(.SaveAs { audio: move audio, suffix: suffix.clone() })
+            return
+        }
+    }
+}
+
+/// Save a sound to the file that someone chose.
+fn App.save_sound_to(mut a: App, audio: Vec<u8>, suffix: str, path: str) needs { Reach } {
+    if std.text.lower(path).ends_with(".$suffix") { return a.write_sound(audio, path) }
+    // The dialog only asked about the name without the ending.
+    let whole = "$path.$suffix"
+    if !(std.sys.Fs.exists(whole) ?? false) { return a.write_sound(audio, whole) }
+    a.saving = .Some(.{ audio: audio.clone(), path: whole.clone() })
+    a.question = .Some(.{ title: "Save audio", text: "${s4ts.store.name_of(whole)} already exists. Replace it?", action: "Replace", does: .Replace })
+}
+
+fn App.write_sound(mut a: App, audio: Vec<u8>, path: str) needs { Reach } {
+    a.saving = .None
+    if (try std.sys.Fs.write_atomic(path, audio)).is_err() { a.tell("Could not save the audio file.", true) } else { a.tell("Audio saved", false) }
+}
+
+fn App.delete_line(mut a: App, id: u64) needs { Reach } {
+    a.past.unused.retain { e => e.id != id }
+    let at: Option<u64> = .None
+    for i in 0..a.control.session.history.entries.len() { if a.control.session.history.entries[i].id == id { at = .Some(i) } }
+    if at is .Some(i) {
+        a.control.session.history.remove(i)
+        a.trim_sound()
+        a.save_past()
+    }
+    a.relist()
+    a.advise()
+}
+
+fn App.unshorten(mut a: App, id: u64) needs { Reach } {
+    a.past.whole.push(id)
+    a.relist()
+}
+
+/// After the question.
+fn App.clear_past(mut a: App) needs { Reach } {
+    let problem = try { a.log.clear()?; "" } catch { s4ts.core.Trouble { message } => message.clone() }
+    if !problem.is_empty() { return a.tell(problem, true) }
+    a.control.session.history.entries = []
+    a.past.unused = []
+    a.past.clips = []
+    a.past.whole = []
+    a.relist()
+    a.advise()
+}
+
+/// Old lines go while S4TS runs, too.
+fn App.expire(mut a: App) needs { Reach } {
+    let before = a.control.session.history.entries.len()
+    a.control.session.history.prune(a.now(), a.settings().history_days)
+    if a.control.session.history.entries.len() != before {
+        a.trim_sound()
+        a.save_past()
+    }
+    a.relist()  // The days have other names after midnight.
+    a.advise()
+}
+
+/// Who would say a line that has no sound. That isn't always who said it first.
+pub fn App.say_again(a: App) -> str {
+    if !a.control.session.settings.speak { return "" }
+    let voice = a.voice_name()
+    if voice == NO_VOICE { return "Say again" }
+    if service_of(a.control.session.settings) is .SixtyDb { "Say again with 60dB" } else { "Say again as $voice" }
+}

@@ -1,0 +1,209 @@
+/// Pictures of the window with made-up voices and lines, to look at and for the self-test. Nothing
+/// of the user's is read, and nothing leaves the computer.
+namespace s4ts.window
+
+/// No clipboard and no other app.
+pub layer NoHands: s4ts.system.Hands {
+    fn copy(text: str) -> bool { !text.is_empty() }
+    fn remember() -> bool { false }
+    fn paste(text: str) -> s4ts.system.Paste { if text.is_empty() { .NoTarget } else { .Unavailable } }
+    fn give_back() {}
+    fn holds_modifiers() -> bool { false }
+    fn quits() -> bool { false }
+}
+
+/// No key store.
+pub layer NoKeys: s4ts.system.Keys {
+    fn read(name: str) -> str { if name.is_empty() { "" } else { "" } }
+    fn write(name: str, value: str) -> bool { name.is_empty() && value.is_empty() }
+}
+
+/// No network.
+pub layer NoWeb: s4ts.system.Web {
+    fn ask(request: s4ts.system.Request, flag: s4ts.system.Flag) -> s4ts.system.Answer fails { s4ts.system.NoAnswer } {
+        if request.url.is_empty() && flag == s4ts.system.NEVER { return .{ status: 0 } }
+        fail .Offline
+    }
+    fn save(url: str, path: str, size: u64, flag: s4ts.system.Flag) -> u32 fails { s4ts.system.NoAnswer } {
+        if url.is_empty() && path.is_empty() && size == 0 && flag == s4ts.system.NEVER { return 0 }
+        fail .Offline
+    }
+}
+
+/// What the pictures may use: a disk of their own, which is only in memory.
+layer Pretend = { std.sys.MemFs, NoHands, NoKeys, Ruler.Live }
+
+const SCENES: [str; 21] = [
+    "1-first-run", "2-ready-empty", "3-history", "4-voices", "5-voices-search", "6-settings-voice", "6-settings-calls"
+    "6-settings-shortcut", "6-settings-recognition", "6-settings-text", "7-listening", "8-transcribing", "9-making", "10-speaking"
+    "12-error", "13-text-only", "14-menu", "15-choices", "16-question", "17-history-search", "11-overlay"
+]
+
+priv fn sample_voices() -> Vec<s4ts.voice.Voice> {
+    let out: Vec<s4ts.voice.Voice> = []
+    for (id, name, about) in [
+        ("6WwXjDDEMyNmFG95zycZ", "Eldrin", "British male, calm"), ("21m00Tcm4TlvDq8ikWAM", "Rachel", "American female, calm")
+        ("EXAVITQu4vr4xnSDxMaL", "Sarah - Mature, Reassuring, Confident", ""), ("JBFqnCBsd6RMkjVDRZzb", "George - Warm, Captivating Storyteller", "")
+        ("pqHfZKP75CvOlQylNhV4", "Bill", "American male, wise"), ("XrExE9yKIg1WjnnlVkGX", "Matilda", "American female, upbeat")
+        ("onwK4e9ZLuTAKqWW03F9", "Daniel", "British male, formal"), ("cgSgspJ2msm6clMCkdW9", "Jessica", "American female, playful")
+        ("abcdefghij0123456789", "My own clone", ""), ("nPczCjzI2devNBz1zQrb", "Brian", "American male, deep, resonant")
+    ] {
+        out.push(.{ id: id.clone(), name: name.clone(), about: about.clone(), sample: "https://example.com/$id" })
+    }
+    out
+}
+
+fn pretend(mut a: App) needs { Reach } {
+    a.prefs.outputs = .Some([
+        .{ id: r#"["Core Audio","MacBook Pro Speakers"]"#, label: "MacBook Pro Speakers" }
+        .{ id: r#"["Core Audio","BlackHole 2ch"]"#, label: "BlackHole 2ch" }
+    ])
+    a.prefs.inputs = [.{ id: r#"["Core Audio","MacBook Pro Microphone"]"#, label: "MacBook Pro Microphone" }]
+    a.hear(.Keys { elevenlabs: .{ value: "made up", kept: .System }, sixtydb: .{} })
+    a.voices.loaded = .Some("made up")
+    a.voices.key = "made up"
+    a.voices.all = sample_voices()
+    a.voices.loading = 0
+    a.voices_loaded()
+    a.prefs.here = ["base"]
+    let now = a.now()
+    let lines: Vec<s4ts.core.Entry> = []
+    let heard = "Good morning. The design review starts at 10 on Friday."
+    for (ago, text, voice) in [
+        (40u64, "Good morning. The design review starts at 10 on Monday.", "Eldrin")
+        (300u64, "I'll share my screen in a second, just let me find the right window.", "Eldrin"), (3000u64, "Can everyone hear me okay?", "Rachel")
+        (90000u64, "Leaving at six, see you there.", ""), (90400u64, "One more round and then I really have to go.", "Bill")
+    ] {
+        let id = lines.len() + 1
+        lines.push(.{ id, at: now - ago, original: if ago == 40 { heard.clone() } else { text.clone() }, spoken: if voice.is_empty() { "" } else { text.clone() }, text: text.clone(), voice: voice.clone(), incomplete: voice == "Bill" })
+    }
+    a.control.session.history.entries = move lines
+    a.past.clips.push(.{ id: 1, audio: [1], voice: "Eldrin" })
+    a.relist()
+}
+
+/// Bring the program to a scene, from the one before.
+fn App.act(mut a: App, scene: str) needs { Reach } {
+    let base = ui.Id.root().child("all").child("shell")
+    let job = a.control.session.job
+    match scene {
+        "1-first-run" => a.hear(.Keys { elevenlabs: .{}, sixtydb: .{} })
+        "2-ready-empty" => {
+            pretend(mut a)
+            a.show(.History)
+            let keep = a.control.session.history.entries.clone()
+            a.control.session.history.entries = []
+            a.relist()
+            a.control.session.history.entries = move keep
+        }
+        "3-history" => a.relist()
+        "4-voices" => a.show(.Voices)
+        "5-voices-search" => a.type_in(.Search, "british")
+        "6-settings-voice" => {
+            a.handle(.Clear { field: .Search })
+            a.open_settings(.Voice)
+        }
+        "6-settings-calls" => a.open_section(.Calls)
+        "6-settings-shortcut" => a.open_section(.Shortcut)
+        "6-settings-recognition" => a.open_section(.Recognition)
+        "6-settings-text" => a.open_section(.Text)
+        "7-listening" => {
+            a.show(.History)
+            a.control.ask(.Toggle { origin: .Button })
+            a.take_news()
+            a.hear(.Listening { job: a.control.session.job, problem: "" })
+            a.started = std.sys.Clock.now() - 4000000000
+        }
+        "8-transcribing" => {
+            a.control.ask(.Stop)
+            a.take_news()
+            a.hear(.Heard { job, audio: [1], problem: "" })
+        }
+        "9-making" => a.hear(.Recognized { job, text: "Yes, that works for me.", problem: "" })
+        "10-speaking" => a.hear(.Synthesized { job, audio: [1], problem: "" })
+        "12-error" => {
+            a.hear(.Played { job, problem: "" })
+            a.tell("The recording was silent. Check that the microphone is not muted and that this app may use it.", true)
+        }
+        "13-text-only" => {
+            a.tell("", false)
+            a.handle(.TextOnly { on: true })
+        }
+        "14-menu" => {
+            a.handle(.TextOnly { on: false })
+            a.unfold(.Devices, base.child("column").child("under").child("keys").child("sound"))
+        }
+        "15-choices" => {
+            a.menu = .None
+            a.open_settings(.Recognition)
+            a.unfold(.Values { choice: .WhisperModel }, a.list_id().child("settings").child("Whisper model").child("value").child("picker"))
+        }
+        "16-question" => {
+            a.menu = .None
+            a.show(.History)
+            a.handle(.ClearPast)
+        }
+        "17-history-search" => {
+            a.handle(.Answer { yes: false })
+            a.type_in(.Past, "me")
+            a.type_in(.Lines, "Let's take a short break and\ncome back in five minutes.")
+        }
+        "11-overlay" => {
+            a.overlay.shown = true
+            a.overlay.title = "Eldrin is speaking"
+            a.overlay.hint = "Esc to cancel"
+            a.small.turn(.Play)
+        }
+        _ => {}
+    }
+}
+
+/// Draw every scene into a folder. Returns the names of those that couldn't be saved.
+pub fn pictures(folder: str, fonts: str, light: bool, width: f32, height: f32) -> Vec<str> needs { ui.WindowHost, s4ts.system.Native, std.sys.Clock } {
+    provide { Pretend } {
+        let shop = s4ts.work.Shop { places: .{ root: "/made-up", models: "/models", library: "/library" }, around: .{ folders: [], variables: [], temporary: "/tmp" } }
+        let a = App.new(shop, .{ recognizer: "whisper" }, .{})
+        a.look = if light { s4ts.look.SILVER } else { s4ts.look.BLACK }
+        a.still = true
+        a.width = width
+        a.height = height
+        a.start("")
+        a.control.jobs = []
+        let s = Stage.new(move a)
+        shoot(mut s, folder, fonts)
+    }
+}
+
+priv fn shoot(mut s: Stage, folder: str, fonts: str) -> Vec<str> needs { ui.WindowHost, Reach } {
+    let missing: Vec<str> = []
+    let r = ui.app.Runner.open_headless<Win, Msg>()
+    defer r.close()
+    s4ts.window.fonts(mut r, fonts)
+    let scene: u64 = 0
+    let turns: u64 = 0
+    s.app.act(SCENES[0])
+    while r.next(mut s
+        { s, mut sh => declare(s, mut sh) }
+        { id, s, mut v => if id is .Main { draw_window(s.app, s.art, mut v) } else { draw_over(s.app, s.art, mut v) } }
+        { mut s, move msg, _ => s.inbox.push(move msg) }) {
+        let name = SCENES[scene]
+        let over = name == "11-overlay"
+        s.app.plate.advance(if name == "7-listening" || name == "10-speaking" { 0.75 } else { 0.0 }, turns < 4 && !(s.app.plate.mode is .Seek | .Form))
+        s.app.small.advance(0.7, false)
+        s.app.time = s.app.elapsed()
+        s.app.prefs.model = s.app.whisper_state()
+        s.after(mut r)
+        r.invalidate_all()
+        r.wake_now()
+        turns += 1
+        if turns < (if s.app.plate.mode is .Idle { 12 } else { 70 }) { continue }
+        let saved = false
+        let _ = r.with_window(if over { Win.Over } else { Win.Main }) { mut w => saved = w.screenshot("$folder/$name.png") }
+        if !saved { missing.push(name.clone()) }
+        turns = 0
+        scene += 1
+        if scene == SCENES.len() { break }
+        s.app.act(SCENES[scene])
+    }
+    missing
+}

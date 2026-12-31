@@ -1,0 +1,30 @@
+namespace s4ts.trial
+
+/// What a stand-in for the sound service was asked to do.
+pub service Heard { fn log() -> Vec<str> }
+
+/// A sound service with these devices, whose microphone hears a recording.
+pub layer Studio(move outputs: Vec<s4ts.system.Found>, move inputs: Vec<s4ts.system.Found>, move problem: Option<s4ts.system.NoSound>): s4ts.system.Sound, Heard {
+    let calls: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new(Vec.new<str>())
+    fn devices(input: bool) -> s4ts.system.Devices {
+        s4ts.system.Devices { service: "Core Audio", found: if input { inputs.clone() } else { outputs.clone() } }
+    }
+    fn play(audio: Vec<u8>, address: str, volume: f32, flag: s4ts.system.Flag) fails { s4ts.system.NoSound } {
+        calls.with { mut c => c.push("play ${audio.len()} on '$address' at $volume") }
+        if problem is .Some(why) { fail why }
+    }
+    fn listen(address: str) fails { s4ts.system.NoSound } {
+        calls.with { mut c => c.push("listen to '$address'") }
+        if problem is .Some(why) { fail why }
+    }
+    fn level() -> f32 { 0.5 }
+    fn heard() -> Vec<u8> fails { s4ts.system.NoSound } {
+        calls.with { mut c => c.push("heard") }
+        if problem is .Some(why) { fail why }
+        wav(1000)
+    }
+    fn deafen() { calls.with { mut c => c.push("deafen") } }
+    fn log() -> Vec<str> { calls.with { mut c => c.clone() } }
+}
+
+pub fn device(name: str, standard: bool) -> s4ts.system.Found { .{ address: "at-$name", name: name.clone(), standard } }

@@ -1,0 +1,10 @@
+namespace s4ts.trial
+
+/// A Whisper that always hears the same.
+pub layer Ear(move text: str): s4ts.system.Whisper {
+    fn open(folder: str, model: str, gpu: bool) fails { s4ts.system.NoWords } { if model.is_empty() || folder.is_empty() && gpu { fail .NoModel } }
+    fn listen(audio: Vec<u8>, language: str, hints: str, flag: s4ts.system.Flag) -> str fails { s4ts.system.NoWords } {
+        if audio.is_empty() || flag != s4ts.system.NEVER && language == hints { fail .Unreadable }
+        text.clone()
+    }
+}

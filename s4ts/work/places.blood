@@ -1,0 +1,40 @@
+namespace s4ts.work
+
+/// The first of these folders that has something in it, or the last one.
+priv fn having(folders: Vec<str>, name: str) -> str needs { std.sys.Fs } {
+    for folder in folders { if std.sys.Fs.exists(s4ts.store.within(folder, name)) ?? false { return folder.clone() } }
+    folders[folders.len() - 1].clone()
+}
+
+/// Whisper models are large, so other apps may use them too, and no backup has to keep them.
+priv fn models_folder() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let base = match std.os.target() {
+        .Windows => std.sys.Env.var("LOCALAPPDATA") ?? ""
+        .MacOs => s4ts.store.within(home, "Library/Application Support")
+        _ => {
+            let own = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+            if s4ts.store.is_whole_path(own) { own } else { s4ts.store.within(home, ".local/share") }
+        }
+    }
+    s4ts.store.within(s4ts.store.within(base, "S4TS"), "models")
+}
+
+/// Look for what comes with the program: beside it, in a Mac's app, or in the folder of its source.
+/// `root` is where the settings are.
+pub fn Places.find(root: str) -> Places needs { std.sys.Env, std.sys.Fs, s4ts.system.Native } {
+    let program = s4ts.system.take_text(s4ts.system.Native.program())
+    let here = s4ts.store.above(program)
+    let above = s4ts.store.above(here)
+    let source = s4ts.store.above(above)
+    Places {
+        root: root.clone()
+        models: models_folder()
+        library: having([s4ts.store.within(above, "Frameworks"), s4ts.store.within(here, "whisper"), s4ts.store.within(above, "lib/s4ts")], match std.os.target() {
+            .MacOs => "whisper.framework"
+            .Windows => "whisper.dll"
+            _ => "libwhisper.so.1"
+        })
+        fonts: having([s4ts.store.within(above, "Resources/fonts"), s4ts.store.within(here, "fonts"), s4ts.store.within(above, "share/s4ts/fonts"), s4ts.store.within(above, "assets/fonts"), s4ts.store.within(source, "assets/fonts")], "MonaSans-Regular.ttf")
+    }
+}

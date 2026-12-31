@@ -1,0 +1,245 @@
+namespace s4ts.work
+
+fn shop() -> Shop {
+    Shop { places: .{ root: "/root", models: "/models", library: "/library" }, around: .{ folders: [], variables: [], temporary: "/tmp" } }
+}
+
+fn control(settings: s4ts.core.Settings) -> Control {
+    let c = Control.new(shop(), settings, .{})
+    c.keys = KeyRing { elevenlabs: "key" }
+    c
+}
+
+/// ElevenLabs hears and speaks, and the text is copied.
+fn usual() -> s4ts.core.Settings { s4ts.core.Settings { recognizer: "elevenlabs", delivery: "copy" } }
+
+fn name(job: Job) -> str {
+    match job {
+        .Listen { device, .. } => "listen $device"
+        .Hear { .. } => "hear"
+        .Deafen => "deafen"
+        .Read { path, .. } => "read $path"
+        .Recognize { audio, .. } => "recognize ${audio.len()}"
+        .Synthesize { text, .. } => "synthesize $text"
+        .Play { audio, .. } => "play ${audio.len()}"
+        .FetchModel { model, .. } => "fetch $model"
+        _ => "other"
+    }
+}
+
+/// The jobs since the last call, first those for the microphone.
+fn jobs(mut c: Control) -> str {
+    let names = Vec.new<str>()
+    for job in c.microphone_jobs { names.push(name(job)) }
+    for job in c.jobs { names.push(name(job)) }
+    c.microphone_jobs = []
+    c.jobs = []
+    std.text.join(names, ", ")
+}
+
+/// The news since the last call.
+fn news(mut c: Control) -> str {
+    let names = Vec.new<str>()
+    for one in c.news {
+        names.push(match one {
+            .Step { command, clip } => match command.action {
+                .Record => "record"
+                .Capture => "capture"
+                .Transcribe => "transcribe"
+                .Synthesize => "synthesize"
+                .Play => "play"
+                .Copy => "copy"
+                .Paste => "paste"
+                .Done => "done ${clip.len()}"
+                .Replayed => "replayed ${clip.len()}"
+                .Cancelled => "cancelled ${clip.len()}"
+                .Failed => "failed ${clip.len()}: ${command.message}"
+                .Ignore => "ignore"
+            }
+            .Listening => "listening"
+            .Refused { origin } => if origin is .Shortcut { "refused shortcut" } else { "refused" }
+        })
+    }
+    c.news = []
+    std.text.join(names, ", ")
+}
+
+fn sound(size: u64) -> Vec<u8> { s4ts.trial.wav(size) }
+
+test "a line goes from the microphone to the voice, and then to the clipboard" {
+    provide { s4ts.system.Native, s4ts.trial.Palm, std.sys.Clock.Test, std.sys.MemFs } {
+        let c = control(.{ input_id: "mic", ..usual() })
+        c.ask(.Press { origin: .Button })
+        assert c.busy() && jobs(mut c) == "listen mic" && news(mut c) == "record"
+        assert c.hear(.Listening { job: 1, problem: "" }) && news(mut c) == "listening"
+        c.ask(.Release { origin: .Button })
+        assert jobs(mut c) == "hear" && news(mut c) == "capture"
+        assert c.hear(.Heard { job: 1, audio: sound(50), problem: "" })
+        assert jobs(mut c) == "recognize 50" && news(mut c) == "transcribe" && c.unheard.len() == 50
+        assert c.hear(.Recognized { job: 1, text: " Hello ", problem: "" })
+        assert jobs(mut c) == "synthesize Hello" && news(mut c) == "synthesize" && c.unheard.is_empty()
+        assert c.hear(.Synthesized { job: 1, audio: sound(70), problem: "" })
+        assert jobs(mut c) == "play 70" && news(mut c) == "play"
+        assert c.hear(.Played { job: 1, problem: "" })
+        assert jobs(mut c) == "" && news(mut c) == "copy, done 70" && !c.busy()
+        assert s4ts.trial.Grip.did() == ["copy Hello"]
+        assert c.session.history.entries.len() == 1
+    }
+}
+
+test "a cancelled line leaves nothing behind" {
+    provide { s4ts.system.Native, s4ts.trial.Palm, std.sys.Clock.Test, std.sys.MemFs } {
+        let c = control(usual())
+        c.ask(.Press { origin: .Button })
+        let flag = if c.microphone_jobs[0] is .Listen { flag, .. } { flag } else { s4ts.system.NEVER }
+        c.ask(.Cancel)
+        assert flag.stopped() && !c.busy()
+        assert jobs(mut c) == "listen , deafen" && news(mut c) == "record, cancelled 0"
+        // The microphone opened too late.
+        assert c.hear(.Listening { job: 1, problem: "" }) && news(mut c) == "" && c.next_tick() == 0
+        c.ask(.Speak { text: "Hi" })
+        assert c.hear(.Synthesized { job: 2, audio: sound(70), problem: "" })
+        c.ask(.Cancel)
+        assert c.hear(.Played { job: 2, problem: "" })
+        assert news(mut c) == "synthesize, play, cancelled 70" && c.session.history.entries.is_empty()
+    }
+}
+
+test "the microphone closes after a failure, and after two minutes" {
+    provide { s4ts.system.Native, s4ts.trial.Palm, std.sys.Clock.Test, std.sys.MemFs } {
+        let c = control(usual())
+        c.ask(.Toggle { origin: .Button })
+        let _ = c.hear(.Listening { job: 1, problem: "No microphone." })
+        assert jobs(mut c) == "listen , deafen" && news(mut c) == "record, failed 0: No microphone."
+        c.ask(.Toggle { origin: .Button })
+        let _ = c.hear(.Listening { job: 2, problem: "" })
+        assert c.next_tick() == LONGEST
+        std.sys.Clock.Test.advance(std.time.seconds(119))
+        c.tick()
+        assert c.session.phase is .Recording
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        c.tick()
+        assert c.session.phase is .Closing && c.next_tick() == 0
+        assert jobs(mut c) == "listen , hear"
+        let _ = c.hear(.Heard { job: 2, audio: [], problem: "Nothing heard." })
+        assert jobs(mut c) == "" && news(mut c).ends_with("failed 0: Nothing heard.")
+    }
+}
+
+test "a new hold during a quick tap records, or is refused" {
+    provide { s4ts.system.Native, s4ts.trial.Palm, std.sys.Clock.Test, std.sys.MemFs } {
+        let c = control(.{ activation: "hold", ..usual() })
+        c.ask(.Press { origin: .Shortcut })
+        c.ask(.Release { origin: .Shortcut })
+        c.ask(.Press { origin: .Shortcut })
+        let _ = c.hear(.Heard { job: 1, audio: [], problem: "Too short." })
+        assert news(mut c) == "record, capture, failed 0: Too short., record" && c.session.phase is .Recording
+        // Let go before the tap has closed.
+        c.ask(.Release { origin: .Shortcut })
+        c.ask(.Press { origin: .Shortcut })
+        c.ask(.Release { origin: .Shortcut })
+        let _ = c.hear(.Heard { job: 2, audio: [], problem: "Too short." })
+        assert news(mut c) == "capture, failed 0: Too short." && !c.busy()
+        // The tap was a real line after all.
+        c.ask(.Press { origin: .Shortcut })
+        c.ask(.Release { origin: .Shortcut })
+        c.ask(.Press { origin: .Shortcut })
+        let _ = c.hear(.Heard { job: 3, audio: sound(50), problem: "" })
+        assert news(mut c) == "record, capture, transcribe, refused shortcut"
+        c.ask(.Press { origin: .Shortcut })
+        c.ask(.Toggle { origin: .Tray })
+        assert news(mut c) == "refused shortcut, refused"
+    }
+}
+
+test "a recording that failed can be tried again" {
+    provide { s4ts.system.Native, s4ts.trial.Palm, std.sys.Clock.Test, std.sys.MemFs } {
+        let c = control(usual())
+        c.ask(.Open { path: "/a.wav" })
+        assert jobs(mut c) == "read /a.wav"
+        let _ = c.hear(.Heard { job: 1, audio: sound(50), problem: "" })
+        let _ = c.hear(.Recognized { job: 1, text: "", problem: "Offline." })
+        assert c.unheard.len() == 50 && !c.older && jobs(mut c) == "recognize 50"
+        c.try_again()
+        assert jobs(mut c) == "recognize 50" && !c.older
+        c.ask(.Cancel)
+        assert c.unheard.len() == 50 && !c.older
+        // Another recording that is cancelled brings back the first.
+        c.ask(.Open { path: "/b.wav" })
+        assert c.older
+        let _ = c.hear(.Heard { job: 3, audio: sound(60), problem: "" })
+        assert c.unheard.len() == 60 && !c.older
+        c.ask(.Cancel)
+        assert c.unheard.len() == 50 && c.older
+        c.ask(.Speak { text: "Typed" })
+        assert c.unheard.is_empty() && !c.older
+    }
+}
+
+test "Whisper waits for its model, which one download brings" {
+    provide { s4ts.system.Native, s4ts.trial.Palm, std.sys.Clock.Test, std.sys.MemFs } {
+        let c = control(.{ recognizer: "whisper", whisper_model: "tiny", ..usual() })
+        c.ask(.Open { path: "/a.wav" })
+        let _ = c.hear(.Heard { job: 1, audio: sound(50), problem: "" })
+        assert jobs(mut c) == "read /a.wav, fetch tiny" && c.awaited == "tiny" && c.fetched("tiny") is .Some(_)
+        c.ask(.Cancel)
+        assert c.awaited == "" && c.fetched("tiny") is .Some(_)
+        c.ask(.Open { path: "/b.wav" })
+        let _ = c.hear(.Heard { job: 2, audio: sound(60), problem: "" })
+        assert jobs(mut c) == "read /b.wav"
+        let _ = c.hear(.ModelHere { model: "tiny", problem: "Offline." })
+        assert news(mut c).ends_with("failed 0: Offline.") && c.unheard.len() == 60 && c.fetched("tiny") is .None
+        c.try_again()
+        assert jobs(mut c) == "fetch tiny"
+    }
+}
+
+test "a paste waits for the keys, and gives the clipboard back" {
+    provide { s4ts.system.Native, s4ts.trial.Palm, std.sys.Clock.Test, std.sys.MemFs } {
+        let c = control(.{ delivery: "paste", speak: false, ..usual() })
+        c.ask(.Press { origin: .Shortcut })
+        s4ts.trial.Grip.hold(true)
+        c.ask(.Release { origin: .Shortcut })
+        let _ = c.hear(.Heard { job: 1, audio: sound(50), problem: "" })
+        let _ = c.hear(.Recognized { job: 1, text: "Hello", problem: "" })
+        c.tick()
+        assert c.busy() && c.next_tick() == 20000000 && s4ts.trial.Grip.did() == ["remember"]
+        s4ts.trial.Grip.hold(false)
+        c.tick()
+        assert !c.busy() && s4ts.trial.Grip.did() == ["remember", "paste Hello"]
+        assert c.next_tick() == LOAN
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        c.tick()
+        assert s4ts.trial.Grip.did().len() == 3 && c.next_tick() == 0
+        // Whoever never lets go is told so.
+        s4ts.trial.Grip.hold(true)
+        s4ts.trial.Grip.refuse(.KeysHeld)
+        c.ask(.Press { origin: .Shortcut })
+        c.ask(.Release { origin: .Shortcut })
+        let _ = c.hear(.Heard { job: 2, audio: sound(50), problem: "" })
+        let _ = c.hear(.Recognized { job: 2, text: "Again", problem: "" })
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        c.tick()
+        assert !c.busy() && news(mut c).ends_with("Let go of the shortcut keys before pasting. Copy the text from S4TS and paste it yourself.")
+        assert c.session.history.entries.len() == 2
+    }
+}
+
+test "nothing starts without what it needs" {
+    provide { s4ts.system.Native, s4ts.trial.Palm, std.sys.Clock.Test, std.sys.MemFs } {
+        let c = control(usual())
+        c.keys = KeyRing {}
+        c.ask(.Press { origin: .Shortcut })
+        assert !c.busy() && jobs(mut c) == "" && news(mut c).starts_with("failed 0: ")
+        c.keys = KeyRing { elevenlabs: "key" }
+        c.ask(.Replay { clip: [] })
+        assert news(mut c) == "failed 0: There is no generated audio to replay."
+        c.ask(.Replay { clip: sound(9) })
+        assert jobs(mut c) == "play 16"
+        let _ = c.hear(.Played { job: 1, problem: "" })
+        assert news(mut c) == "play, replayed 16"
+        c.close()
+        c.ask(.Speak { text: "Late" })
+        assert !c.busy() && jobs(mut c) == ""
+    }
+}

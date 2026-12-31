@@ -1,0 +1,58 @@
+namespace s4ts.window
+
+priv fn usual() -> s4ts.core.Settings { s4ts.core.Settings {} }
+
+test "every value that a choice offers can be saved" {
+    let all: [Choice; 9] = [.Provider, .VoiceModel, .Recognizer, .WhisperModel, .WhisperDevice, .ScribeModel, .Delivery, .Activation, .HistoryDays]
+    for c in all {
+        assert c.shown(c.of(usual())) != "${c.of(usual())} (unavailable)"
+        for one in c.options() {
+            let s = usual()
+            c.put(mut s, one.value)
+            assert c.of(s) == one.value
+            s.validate()?
+        }
+    }
+    assert Choice.WhisperDevice.shown("tpu") == "tpu (unavailable)"
+}
+
+test "an edit stays while something else is saved" {
+    let before = usual()
+    let edits = s4ts.core.Settings { language: "xyzzy", volume: 0.5, ..before.clone() }
+    let now = s4ts.core.Settings { voice_name: "Ann", volume: 0.8, tray: false, ..before.clone() }
+    let both = merged(edits, before, now)
+    assert both.language == "xyzzy" && both.volume == 0.5 && both.voice_name == "Ann" && !both.tray
+}
+
+test "one bad value doesn't keep the others from being saved" {
+    let wanted = s4ts.core.Settings { language: "english", volume: 0.3, shortcut: "Q", vocabulary: ["Blood", "a term that is far longer than the fifty letters it may have"], ..usual() }
+    let (good, refused) = sorted(usual(), wanted, ["no rule"])
+    assert good.volume == 0.3 && good.language.is_empty() && good.shortcut == usual().shortcut && good.vocabulary.len() == 1
+    assert refused.language == "Use a two- or three-letter language code, or leave it blank."
+    assert refused.shortcut.contains("so typing doesn't trigger it")
+    assert refused.vocabulary == "“a term that is far longer than…”. Use 1–50 characters per line."
+    assert refused.replacements == "“no rule”. Write it as: heard => said"
+    assert refused.hex_model.is_empty()
+    let (all, none) = sorted(usual(), s4ts.core.Settings { language: "de", ..usual() }, [])
+    assert all.language == "de" && none == Refused {}
+}
+
+test "rules and terms are read as they are typed" {
+    let (rules, odd) = read_rules(" eleven labs => ElevenLabs \n\nnothing\n um =>\n=> x")
+    assert rules.len() == 2 && rules[0].replacement == "ElevenLabs" && rules[1].replacement.is_empty()
+    assert odd.len() == 2 && odd[0] == "nothing" && odd[1] == "=> x"
+    assert write_rules(rules) == "eleven labs => ElevenLabs\num => "
+    assert read_terms("a\n b \n\na") == ["a", "b"]
+}
+
+test "sliders have whole steps" {
+    assert Amount.Volume.at(0.504) == 0.5 && Amount.Volume.shown(0.5) == "50%"
+    assert Amount.Speed.at(1.0) == 1.2 && Amount.Speed.at(0.0) == 0.7 && Amount.Speed.shown(1.05) == "1.05×"
+    assert std.f32.abs(Amount.Speed.share(1.2) - 1.0) < 0.0001
+}
+
+test "sizes and lists read well" {
+    assert size_of(77691713) == "78 MB" && size_of(3095033483) == "3.1 GB" && size_of(1533763059) == "1.5 GB"
+    assert listed(["a"]) == "a" && listed(["a", "b"]) == "a and b" && listed(["a", "b", "c"]) == "a, b and c"
+    assert lines_of(1) == "1 line" && lines_of(12) == "12 lines"
+}

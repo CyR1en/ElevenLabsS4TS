@@ -1,0 +1,39 @@
+namespace s4ts.system
+
+/// How a paste went, in the order of the C function's answers.
+@derive(Copy, Eq)
+pub enum Paste { Done, NoTarget, Moved, NotAllowed, KeysHeld, ClipboardBusy, Failed, Unavailable }
+
+/// The clipboard, and the app in front. All of it is for the window's own thread.
+pub service Hands default Hands.Live {
+    fn copy(text: str) -> bool
+    /// Remember the window in front, to paste into it later. False if that is S4TS, or unknown.
+    fn remember() -> bool
+    /// Paste into that window, if it is still in front. What was on the clipboard before comes back
+    /// with `give_back`, which has to wait until the app has read the text.
+    fn paste(text: str) -> Paste
+    fn give_back()
+    fn holds_modifiers() -> bool
+    /// Whether the window closes because someone pressed the keys to quit.
+    fn quits() -> bool
+}
+
+pub layer Hands.Live: Hands needs { Desk } {
+    fn copy(text: str) -> bool { Desk.clipboard_write(text) }
+    fn remember() -> bool { Desk.target_remember() }
+    fn paste(text: str) -> Paste {
+        match Desk.paste(text) {
+            0 => .Done
+            1 => .NoTarget
+            2 => .Moved
+            3 => .NotAllowed
+            4 => .KeysHeld
+            5 => .ClipboardBusy
+            6 => .Failed
+            _ => .Unavailable
+        }
+    }
+    fn give_back() { Desk.clipboard_restore() }
+    fn holds_modifiers() -> bool { Desk.modifiers_down() }
+    fn quits() -> bool { Desk.quit_pressed() }
+}

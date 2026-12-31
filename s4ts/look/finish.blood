@@ -1,0 +1,213 @@
+/// The two finishes, black and silver, like hi-fi equipment. Every colour and measure of the
+/// window comes from here.
+namespace s4ts.look
+
+@derive(Copy, Eq)
+pub struct Finish {
+    pub dark: bool
+    /// The shell, where the desktop doesn't show through it.
+    pub body: u32
+    /// The side that changes.
+    pub panel: u32
+    pub field: u32
+    pub hover: u32
+    pub chosen: u32
+    pub line: u32
+    /// Outlines, slider tracks and scroll bars: just enough to be seen on the panel.
+    pub rim: u32
+    /// The same for small parts, and on any surface.
+    pub edge: u32
+    pub ink: u32
+    pub soft: u32
+    pub faint: u32
+    /// The talk key and other main actions.
+    pub key: u32
+    pub key_low: u32
+    pub key_ink: u32
+    pub warn: u32
+    pub focus: u32
+    /// Small words straight on the shell, where anything can be behind them.
+    pub lit_ink: u32
+    pub lit_warn: u32
+    /// How strong a small button there is, in the colour of the ink.
+    pub chip: f32
+    /// The milk in the frosted glass, and how much of it there is.
+    pub veil: u32
+    pub shade: f32
+    /// Light from above on a painted shell.
+    pub shine: f32
+    pub panel_shows: f32
+    /// White light on an edge: at its top and at its bottom.
+    pub lit: f32
+    pub lit_low: f32
+    pub key_lit: f32
+    /// How light the sand is. Zero leaves its colours alone.
+    pub sand: f32
+    /// Whether the desktop shows through the shell.
+    pub clear: bool = false
+}
+
+pub const BLACK: Finish = Finish {
+    dark: true
+    body: 0x282B2C
+    panel: 0x1E2122
+    field: 0x2A2E2F
+    hover: 0x303536
+    chosen: 0x383E3F
+    line: 0x363B3C
+    rim: 0x697170
+    edge: 0x747D7C
+    ink: 0xEEF1EF
+    soft: 0xAEB6B4
+    faint: 0x8F9796
+    key: 0xE9ECEA
+    key_low: 0xA3A9A7
+    key_ink: 0x171B1B
+    warn: 0xFF9A8B
+    focus: 0x7FB4C9
+    lit_ink: 0xD9DFDC
+    lit_warn: 0xFFC9BF
+    chip: 0.11
+    veil: 0x363C3E
+    shade: 0.55
+    shine: 0.045
+    panel_shows: 0.9
+    lit: 0.2
+    lit_low: 0.1
+    key_lit: 0.75
+    sand: 0.0
+}
+
+pub const SILVER: Finish = Finish {
+    dark: false
+    body: 0xD6DAD8
+    panel: 0xE9ECEA
+    field: 0xF8F9F8
+    hover: 0xDEE2E0
+    chosen: 0xCFD5D2
+    line: 0xC6CCC9
+    rim: 0x7D8684
+    edge: 0x6F7977
+    ink: 0x161A1A
+    soft: 0x4B5453
+    faint: 0x59605F
+    key: 0x1F2424
+    key_low: 0x050707
+    key_ink: 0xF3F5F3
+    warn: 0xA82A1B
+    focus: 0x1F6F8B
+    lit_ink: 0x2A3231
+    lit_warn: 0x821B0F
+    chip: 0.08
+    veil: 0xF1F4F2
+    shade: 0.45
+    shine: 0.35
+    panel_shows: 0.9
+    lit: 0.95
+    lit_low: 0.7
+    key_lit: 0.55
+    sand: 0.27
+}
+
+/// Only ever means that the microphone is live.
+pub const TALLY: u32 = 0xD93A2B
+pub const TALLY_LOW: u32 = 0x8E1F14
+
+/// Corners inside one another share their centre: each radius is the outer one less the gap.
+pub const SHELL: f32 = 30.0
+pub const GAP: f32 = 8.0
+pub const PANEL: f32 = 22.0
+pub const INSET: f32 = 10.0
+/// How far from the edge of the shell the things on it are.
+pub const EDGE: f32 = 18.0
+pub const COLUMN: f32 = 304.0
+
+/// The app's own type. Each weight has a slot of its own.
+pub const TEXT: u8 = 16
+pub const MEDIUM: u8 = 17
+pub const STRONG: u8 = 18
+pub const DISPLAY: u8 = 19
+
+pub fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+pub fn tinted(rgb: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(rgb, alpha) }
+
+priv fn channel(rgb: u32, i: u64) -> f32 { ((rgb >> (16 - 8 * i).to_u32()) & 255).to_f32() / 255.0 }
+
+/// How much light a pixel means, from what it says.
+fn light(said: f32) -> f32 { if said <= 0.04045 { said / 12.92 } else { std.f32.pow((said + 0.055) / 1.055, 2.4) } }
+
+/// What to paint so that a part of a colour shows on what the window holds already, of which `held` is
+/// solid. The graphics card adds up light, but macOS lays the result over the desktop as if it had
+/// added up what pixels say, like a drawing. Pale glass would turn white.
+fn laid(top: u32, alpha: f32, under: u32, held: f32) -> ui.Color {
+    let sum: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3 {
+        let there = channel(under, i) * held
+        sum[i] = (light(channel(top, i) * alpha + there * (1.0 - alpha)) - light(there) * (1.0 - alpha)) / alpha
+    }
+    // Black can't take away more than it covers, so it covers more.
+    let short = sum[0] < 0.0 && sum[1] < 0.0 && sum[2] < 0.0
+    ui.Color { r: ui.clamp01(sum[0]), g: ui.clamp01(sum[1]), b: ui.clamp01(sum[2]), a: if short { ui.clamp01(alpha * 1.2) } else { alpha } }
+}
+
+/// Whether what is painted has to be worked out for the desktop behind it.
+priv fn Finish.floats(look: Finish) -> bool { look.clear && std.os.target() is .MacOs }
+
+/// The shell where the desktop shows through it.
+pub fn Finish.glass(look: Finish) -> ui.Color { if look.floats() { laid(look.veil, look.shade, 0, 0.0) } else { tinted(look.veil, look.shade) } }
+
+/// The panel on it.
+pub fn Finish.pane(look: Finish) -> ui.Color {
+    if look.floats() { laid(look.panel, look.panel_shows, look.veil, look.shade) } else { tinted(look.panel, if look.clear { look.panel_shows } else { 1.0 }) }
+}
+
+/// What a picture on the shell mixes with.
+pub fn Finish.under(look: Finish) -> u32 {
+    if !look.floats() { return look.body }
+    let out: u32 = 0
+    for i in 0..3 { out = out << 8 | (channel(look.veil, i) * look.shade * 255.0).to_u32() }
+    out
+}
+
+/// A colour of which only a part shows on the shell. Mixing light makes thin colours stronger than
+/// they are in a drawing, so this is the part that looks the same.
+pub fn Finish.thin(look: Finish, rgb: u32, alpha: f32) -> ui.Color {
+    if look.floats() { return laid(rgb, alpha, look.veil, look.shade) }
+    let (ground, top) = (ink(look.body), ink(rgb))
+    let goal = ui.Color.over_srgb(ground, top, alpha)
+    let whole = top.g - ground.g
+    ui.Color.with_alpha(top, if std.f32.abs(whole) < 0.001 { alpha } else { ui.clamp01((goal.g - ground.g) / whole) })
+}
+
+/// The same for a pixel of a picture, for one channel of its colour and of the ground, up to 1. Light
+/// goes with about the square of what a pixel says.
+pub fn thinned(alpha: f32, top: f32, ground: f32) -> f32 {
+    let sum = top + ground
+    if sum < 0.01 { alpha } else { alpha * (2.0 * ground + (top - ground) * alpha) / sum }
+}
+
+/// The pixels on a side of a piece of grain.
+pub const GRAIN: u64 = 512
+
+/// The fine grain of frosted glass: specks that are a little lighter or darker. It repeats without a seam.
+pub fn grain(look: Finish) -> Vec<u8> {
+    let out = Vec.filled<u8>(GRAIN * GRAIN * 4, 0)
+    let under = channel(look.under(), 1)
+    let seed: u32 = 2463534242
+    for i in 0..GRAIN * GRAIN {
+        // Four throws together come close to the bell curve.
+        let sum: f32 = 0.0
+        for _ in 0..4 {
+            seed ^= seed << 13
+            seed ^= seed >> 17
+            seed ^= seed << 5
+            sum += (seed >> 16).to_f32() / 65535.0 - 0.5
+        }
+        let speck = sum * 1.73 * 0.014
+        let top: f32 = if speck > 0.0 { 1.0 } else { 0.0 }
+        for c in 0..3 { out[4 * i + c] = if speck > 0.0 { 255 } else { 0 } }
+        out[4 * i + 3] = (ui.clamp01(thinned(std.f32.abs(speck), top, under)) * 255.0 + 0.5).to_u8()
+    }
+    out
+}

@@ -1,0 +1,123 @@
+namespace s4ts.work
+
+/// What a worker needs from the outside. `done` takes what comes of each job.
+pub struct Shop {
+    pub places: Places
+    pub around: s4ts.ears.Surroundings
+}
+
+/// Do jobs until there are no more. Each worker calls this on its own thread, and the one for the
+/// microphone has a channel of its own, so that opening and closing it stay in order.
+pub fn toil(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Outcome>, shop: Shop, turns: Turns) needs { s4ts.system.Native, s4ts.system.Web, s4ts.system.Keys, s4ts.system.Sound, s4ts.system.Whisper, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    loop {
+        let job = jobs.recv() ?? return
+        let outcome = finish(job, done, shop, turns) ?? continue
+        report(done, move outcome)
+    }
+}
+
+priv fn report(done: std.sync.Channel<Outcome>, move outcome: Outcome) needs { s4ts.system.Native } {
+    let _ = done.try_send(move outcome)
+    s4ts.system.Native.wake()
+}
+
+/// The words of a failure, or none.
+priv fn problem_of<T>(result: std.Result<T, s4ts.core.Trouble>) -> str {
+    match result {
+        .Ok(_) => ""
+        .Err(why) => why.message.clone()
+    }
+}
+
+/// Do one job. Nothing comes of one that was cancelled before it began.
+priv fn finish(job: Job, done: std.sync.Channel<Outcome>, shop: Shop, turns: Turns) -> Option<Outcome> needs { s4ts.system.Native, s4ts.system.Web, s4ts.system.Keys, s4ts.system.Sound, s4ts.system.Whisper, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    match job {
+        .Listen { job, device, flag } => {
+            if flag.stopped() { return .None }
+            let result = try s4ts.sound.listen(device)
+            .Some(.Listening { job, problem: problem_of(result) })
+        }
+        .Hear { job, flag } => {
+            if flag.stopped() { return .None }
+            let result = try s4ts.sound.heard()
+            .Some(.Heard { job, problem: problem_of(result), audio: result.unwrap_or([]) })
+        }
+        .Deafen => {
+            s4ts.system.Sound.deafen()
+            .None
+        }
+        .Read { job, path, flag } => {
+            if flag.stopped() { return .None }
+            let result = try read_recording(path)
+            .Some(.Heard { job, problem: problem_of(result), audio: result.unwrap_or([]) })
+        }
+        .Recognize { job, audio, settings, keys, flag } => {
+            if flag.stopped() { return .None }
+            let result = try recognize(audio, settings, keys, flag, shop.places, shop.around, turns.whisper)
+            .Some(.Recognized { job, problem: problem_of(result), text: result.unwrap_or("") })
+        }
+        .Synthesize { job, text, settings, keys, flag } => {
+            if flag.stopped() { return .None }
+            let result = try synthesize(text, settings, keys, flag)
+            .Some(.Synthesized { job, problem: problem_of(result), audio: result.unwrap_or([]) })
+        }
+        .Play { job, audio, device, volume, flag } => {
+            if flag.stopped() { return .None }
+            let result = try play(audio, device, volume, flag, turns)
+            .Some(.Played { job, problem: problem_of(result) })
+        }
+        .Voices { ticket, key, flag } => {
+            let result = try s4ts.voice.list_voices(key, flag)
+            .Some(.Voices { ticket, problem: problem_of(result), voices: result.unwrap_or([]) })
+        }
+        .Sample { ticket, address, audio, volume, flag } => {
+            let result = try sample(ticket, address, audio, volume, flag, done)
+            .Some(.SampleOver { ticket, problem: problem_of(result) })
+        }
+        .Devices { ticket } => .Some(look(ticket))
+        .FetchModel { model, flag } => {
+            let result = try s4ts.ears.model(model).fetch(shop.places.models, flag)
+            .Some(.ModelHere { model: model.clone(), problem: problem_of(result) })
+        }
+        .WarmModel { model, device } => {
+            let result = turns.whisper.with { _ => try s4ts.ears.model(model).open(shop.places.models, shop.places.library, device) }
+            .Some(.ModelWarm { model: model.clone(), device: device.clone(), problem: problem_of(result) })
+        }
+        .ReadKeys { environment } => .Some(.Keys {
+            elevenlabs: s4ts.store.read_key(.ElevenLabs, environment.elevenlabs)
+            sixtydb: s4ts.store.read_key(.SixtyDb, environment.sixtydb)
+        })
+        .MakeCable => {
+            let result = turns.cable.with { _ => try s4ts.sound.create_cable() }
+            .Some(.CableMade { problem: problem_of(result) })
+        }
+        .KeepCable { device } => {
+            // Playing does the same, and says what is wrong if it can't.
+            if s4ts.sound.is_own(device) { let _ = turns.cable.with { _ => try s4ts.sound.create_cable() } }
+            .Some(.CableKept)
+        }
+    }
+}
+
+priv fn play(audio: Vec<u8>, device: str, volume: f64, flag: s4ts.system.Flag, turns: Turns) needs { s4ts.system.Sound, std.sys.Clock, std.sys.Process } fails { s4ts.core.Trouble } {
+    if s4ts.sound.is_own(device) { turns.cable.with { _ => s4ts.sound.create_cable()? } }
+    s4ts.sound.play(audio, device, volume, flag)?
+}
+
+priv fn sample(ticket: u64, address: str, audio: Vec<u8>, volume: f64, flag: s4ts.system.Flag, done: std.sync.Channel<Outcome>) needs { s4ts.system.Native, s4ts.system.Web, s4ts.system.Sound, std.sys.Process } fails { s4ts.core.Trouble } {
+    let sound = if audio.is_empty() { s4ts.voice.sample(address, flag)? } else { audio.clone() }
+    if flag.stopped() { return }
+    report(done, .SampleHere { ticket, audio: sound.clone() })
+    s4ts.sound.play_privately(sound, volume, flag)?
+}
+
+priv fn look(ticket: u64) -> Outcome needs { s4ts.system.Sound, std.sys.Process } {
+    let inputs = try s4ts.sound.devices(true)
+    let outputs = try s4ts.sound.devices(false)
+    let problem = problem_of(outputs)
+    if problem.is_empty() { problem = problem_of(inputs) }
+    let out = outputs.unwrap_or([])
+    let standard = ""
+    for one in out { if one.standard { standard = one.label.clone() } }
+    .Devices { ticket, inputs: inputs.unwrap_or([]), outputs: out, standard, problem }
+}

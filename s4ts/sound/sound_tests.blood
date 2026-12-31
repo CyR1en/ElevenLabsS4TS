@@ -1,0 +1,105 @@
+namespace s4ts.sound
+
+fn one(name: str) -> Device { Device { id: name.clone(), label: name.clone() } }
+
+test "each cable has the microphone that other apps list" {
+    for (output, microphone) in [
+        ("CABLE Input (VB-Audio Virtual Cable)", "CABLE Output")
+        ("CABLE Input (2- VB-Audio Virtual Cable)", "CABLE Output")
+        ("CABLE In 16ch (VB-Audio Virtual Cable)", "CABLE Output")
+        ("CABLE In 16 Ch (2- VB-Audio Virtual Cable)", "CABLE Output")
+        ("CABLE-A Input (VB-Audio Cable A)", "CABLE-A Output")
+        ("CABLE-B Input (VB-Audio Cable B)", "CABLE-B Output")
+        ("CABLE-C Input (VB-Audio Cable C)", "CABLE-C Output")
+        ("CABLE-D In 16ch (VB-Audio Cable D)", "CABLE-D Output")
+        ("Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)", "Hi-Fi Cable Output")
+        ("VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)", "Voicemeeter Out B1 or Voicemeeter Output")
+        ("Voicemeeter AUX Input (VB-Audio Voicemeeter VAIO)", "Voicemeeter Out B2 or Voicemeeter Aux Output")
+        ("VoiceMeeter VAIO3 Input (VB-Audio VoiceMeeter VAIO3)", "Voicemeeter Out B3 or Voicemeeter VAIO3 Output")
+        ("BlackHole 2ch", "BlackHole 2ch")
+        ("BlackHole 16ch", "BlackHole 16ch")
+        ("BlackHole 64ch", "BlackHole 64ch")
+        ("BlackHole 2ch (2)", "BlackHole 2ch")  // S4TS numbers twins, but other apps don't.
+        ("VB-Cable", "VB-Cable")
+        ("VB-Cable A", "VB-Cable A")
+        ("Loopback Audio", "Loopback Audio")
+        ("Loopback Audio 2 (1)", "Loopback Audio 2")
+        ("Soundflower (2ch)", "Soundflower (2ch)")
+        ("Soundflower (64ch) (1)", "Soundflower (64ch)")
+        ("Line 1 (Virtual Audio Cable)", "Line 1 (Virtual Audio Cable)")
+        ("S4TS Cable", "S4TS Microphone")
+        ("Mix (null sink)", "Monitor of Mix")
+        ("Mix (null sink) (2)", "Monitor of Mix")
+    ] {
+        assert is_cable(output) && cable_microphone(output) == microphone
+    }
+    for name in ["Voicemeeter In 3 (VB-Audio Voicemeeter VAIO)", "My voice (VB-Audio Virtual Cable)", "Loopback: PCM (hw:1,0) - ALSA"] {
+        assert is_cable(name) && cable_microphone(name).is_empty()
+    }
+}
+
+test "other devices are not cables" {
+    for name in [
+        "", "System default", "MacBook Pro Speakers", "Speakers (Realtek(R) Audio)"
+        "SteelSeries Sonar - Gaming (SteelSeries Sonar Virtual Audio Device)", "Headphones (Oculus Virtual Audio Device)"
+        "Speakers (NVIDIA Broadcast)", "HDMI cable (NVIDIA High Definition Audio)", "Dummy Output", "Easy Effects Sink", "default"
+        "BlackHole 2chan", "VB-Audio ", "VB-Cables", "Loopback Audio Mix"
+    ] { assert !is_cable(name) && cable_microphone(name).is_empty() }
+}
+
+test "the plain cable is suggested, whatever the order" {
+    let names: Vec<Device> = [
+        one("Speakers (Realtek(R) Audio)")
+        one("Voicemeeter Input (VB-Audio Voicemeeter VAIO)")
+        one("CABLE-A Input (VB-Audio Cable A)")
+        one("CABLE In 16ch (VB-Audio Virtual Cable)")
+        one("CABLE Input (VB-Audio Virtual Cable)")
+    ]
+    assert best_cable(names) == .Some(names[4].clone())
+    assert best_cable(names.slice(0, 2)) == .Some(names[1].clone())
+    assert best_cable(names.slice(0, 1)) == .None && best_cable([]) == .None
+    names.reverse()
+    assert best_cable(names) == .Some(names[0].clone())
+    assert best_cable([one("BlackHole 16ch"), one("BlackHole 2ch")]) == .Some(one("BlackHole 2ch"))
+    let others: Vec<Device> = [one("Mix (null sink)"), one("Loopback: PCM (hw:1,0)")]
+    assert best_cable(others) == .None  // So that the guide offers to create one.
+    others.push(one(OWN))
+    assert best_cable(others) == .Some(one(OWN))
+}
+
+test "an ID stays the same, and twins are never swapped" {
+    let found = identify(.{ service: "Core Audio", found: [s4ts.trial.device("Mic", false), s4ts.trial.device("Zoë  声", true), s4ts.trial.device("Mic", false)] })
+    assert found[0].id == "[\"Core Audio\", \"Mic\", 1, 2]" && found[0].label == "Mic (1)"
+    assert found[1].id == "[\"Core Audio\", \"Zoë 声\"]" && found[1].label == "Zoë 声" && found[1].standard
+    assert found[2].id == "[\"Core Audio\", \"Mic\", 2, 2]" && found[2].address == "at-Mic"
+    assert device_name(found[2].id) == "Mic" && device_name("odd") == "odd" && device_name("[1]") == "[1]"
+    assert identify(.{ service: "WASAPI", found: [s4ts.trial.device("Mic", false)] })[0].id == "[\"Windows WASAPI\", \"Mic\"]"
+}
+
+fn reason(input: bool, id: str) -> str needs { s4ts.system.Sound, std.sys.Process } {
+    try {
+        if input { listen(id)? } else { play(s4ts.trial.wav(100), id, 2.0, s4ts.system.NEVER)? }
+        ""
+    } catch { s4ts.core.Trouble { message } => message }
+}
+
+test "sound goes where it was told to, or nowhere" {
+    provide { std.sys.Process.Test, s4ts.trial.Studio([s4ts.trial.device("Speakers", true), s4ts.trial.device("BlackHole 2ch", false)], [s4ts.trial.device("Mic", true)], .None) } {
+        assert reason(false, "") == "" && reason(false, "[\"Core Audio\", \"BlackHole 2ch\"]") == "" && reason(true, "[\"Core Audio\", \"Mic\"]") == ""
+        assert reason(false, "[\"Core Audio\", \"Gone\"]") == "The selected speaker is not available: Gone. Reconnect it or choose another one."
+        assert reason(true, "[\"Core Audio\", \"Gone\"]").starts_with("The selected microphone is not available: Gone.")
+        play_privately(s4ts.trial.wav(100), 0.25, s4ts.system.NEVER)?
+        assert s4ts.trial.Heard.log() == ["play 100 on '' at 1.0", "play 100 on 'at-BlackHole 2ch' at 1.0", "listen to 'at-Mic'", "play 100 on 'at-Speakers' at 0.25"]
+    }
+    provide { std.sys.Process.Test, s4ts.trial.Studio([s4ts.trial.device("BlackHole 2ch", true)], [], .Some(.Stalled)) } {
+        assert (try play_privately(s4ts.trial.wav(100), 1.0, s4ts.system.NEVER)).is_err()
+        assert s4ts.trial.Heard.log().is_empty()
+        assert reason(false, "[\"Core Audio\", \"BlackHole 2ch\"]").contains("the cable is still connected")
+        assert reason(false, "").contains("the speaker is still connected")
+    }
+}
+
+test "only null sinks that someone loaded are cables" {
+    let list = "Sink #1\n\tState: IDLE\n\tName: speakers\n\tDescription: Built-in\n\tDriver: PipeWire\n\nSink #2\n\tName: mix\n\tDescription: Mix\n\tDriver: PipeWire\n\tProperties:\n\t\tfactory.name = \"support.null-audio-sink\"\n\t\tpulse.module.id = \"5\"\n\nSink #3\n\tName: easyeffects_sink\n\tDriver: PipeWire\n\t\tfactory.name = \"support.null-audio-sink\"\n\nSink #4\n\tName: auto_null\n\tDriver: module-null-sink.c\n\nSink #5\n\tName: old\n\tDriver: module-null-sink.c\n\nSink #6\n\tName: s4ts_cable\n\tDriver: module-null-sink.c\n"
+    assert null_sinks(list) == ["mix", "old"]
+}

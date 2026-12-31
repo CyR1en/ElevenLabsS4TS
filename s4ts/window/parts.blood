@@ -1,0 +1,362 @@
+namespace s4ts.window
+
+/// An icon in one colour, on the graphics card.
+struct Icon { glyph: s4ts.look.Glyph, rgb: u32, side: u64, image: ui.ImageId }
+
+/// A voice's figure as a fine drawing, there too.
+struct Engraved { figure: s4ts.look.Figure, side: u64, image: ui.ImageId }
+
+/// What the window draws with. The pictures belong to one finish and one scale of the display.
+pub struct Art {
+    pub look: s4ts.look.Finish
+    icons: Vec<Icon> = []
+    engraved: Vec<Engraved> = []
+    grain: ui.ImageId = ui.ImageId.none()
+    /// Pixels for each point, as they were made for.
+    scale: f32 = 2.0
+    /// The two plates, which change with every frame.
+    pub plate: ui.ImageId = ui.ImageId.external(PLATE)
+    pub small: ui.ImageId = ui.ImageId.external(PLATE)
+}
+
+/// Where a window has its plate, if the system has a place for pictures that change.
+const PLATE: ui.ExternalSlot = ui.ExternalSlot { raw: 1 }
+
+/// Show the picture of a plate, which is a square. It gives the image to draw it with.
+fn show_plate(mut w: ui.Window, now: ui.ImageId, mut picture: Vec<u8>, side: u64) -> ui.ImageId needs { ui.WindowHost } {
+    if w.upload_external(PLATE, picture, side, side, .Bgra8) { return ui.ImageId.external(PLATE) }
+    // Linux has only pictures that stay. They have red and blue the other way round.
+    for i in 0..side * side {
+        let blue = picture[4 * i]
+        picture[4 * i] = picture[4 * i + 2]
+        picture[4 * i + 2] = blue
+    }
+    w.replace_image(if now.is_external() { ui.ImageId.none() } else { now }, picture, side, side)
+}
+
+fn Art.icon(art: Art, glyph: s4ts.look.Glyph, rgb: u32, side: u64) -> ui.ImageId {
+    for i in art.icons { if i.glyph == glyph && i.rgb == rgb && i.side == side { return i.image } }
+    ui.ImageId.none()
+}
+
+fn Art.engraving(art: Art, figure: s4ts.look.Figure, side: u64) -> ui.ImageId {
+    for e in art.engraved { if e.side == side && e.figure == figure { return e.image } }
+    ui.ImageId.none()
+}
+
+// Words
+
+fn type_of(size: f32, face: u8) -> ui.Font { ui.Font.sized(size, face) }
+
+/// One line, as wide as it is.
+fn words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, rgb: u32) {
+    v.text(key, text, v.style(.{ color: .Some(s4ts.look.ink(rgb)), font: type_of(size, face) }))
+}
+
+/// Text that goes on on the next line. The size of a small hint has a little more air.
+fn prose(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, rgb: u32) {
+    v.text_box(key, text, .Fill, .Hug, v.style(.{ color: .Some(s4ts.look.ink(rgb)), font: ui.Font { line_height: if size == 13.0 { 19.0 } else { std.f32.round(size * 1.4) }, ..type_of(size, face) } }))
+}
+
+/// The most of a text that fits, with an ellipsis if that isn't all. The letters are measured one
+/// by one, as each new text is only measured after the drawing asked for it.
+fn fitted(mut v: ui.View<Msg>, text: str, room: f32, font: ui.Font) -> str {
+    if text.len() <= 400 && v.measure_text(text, font) <= room { return text.clone() }
+    let left = room - v.measure_text("…", font)
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < text.len() && end < 400 {
+        let next = ui.next_utf8_cluster(text, at, text.len())
+        left -= v.measure_text(text[at..next], font)
+        if left < 0.0 { break }
+        at = next
+        end += 1
+    }
+    "${text[0..at].trim_end()}…"
+}
+
+/// One line that shortens. The ending stays in view.
+fn elided(mut v: ui.View<Msg>, key: str, text: str, ending: str, room: f32, size: f32, face: u8, rgb: u32) {
+    let font = type_of(size, face)
+    let shown = fitted(mut v, text, room - (if ending.is_empty() { 0.0 } else { v.measure_text(ending, font) }), font)
+    words(mut v, key, "$shown$ending", size, face, rgb)
+    if shown != text { v.describe_label("$text$ending") }
+}
+
+/// A figure, or nothing while it is on its way.
+fn engraving(mut v: ui.View<Msg>, art: Art, key: str, figure: s4ts.look.Figure, side: u64) {
+    v.image(key, .{ w: side.to_f32(), h: side.to_f32() }, art.engraving(figure, side))
+    v.decorative()
+}
+
+fn rule(mut v: ui.View<Msg>, art: Art, key: str) {
+    v.rect(key, .{ w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(.{ bg: .Some(s4ts.look.ink(art.look.line)) }) })
+    v.decorative()
+}
+
+// Buttons
+
+/// What stands on a button, and whether it is the one to press.
+@derive(Copy, Eq)
+pub enum Rank { Main, Usual }
+
+/// A button with words, and with an icon before them if it has one.
+fn button(mut v: ui.View<Msg>, art: Art, key: str, text: str, rank: Rank, enabled: bool, glyph: Option<s4ts.look.Glyph>, move does: Msg) {
+    let look = art.look
+    let main = rank is .Main && enabled
+    let rgb = if !enabled { look.faint } else if main { look.key_ink } else { look.ink }
+    let face = if rank is .Main { s4ts.look.STRONG } else { s4ts.look.MEDIUM }
+    let clear = ui.Color.clear()
+    let style = v.style(.{
+        bg: .Some(if main { s4ts.look.ink(look.key) } else if rank is .Main { clear } else { s4ts.look.ink(look.field) })
+        hover_bg: if !enabled { .None } else { .Some(s4ts.look.ink(if main { look.key_low } else { look.hover })) }
+        pressed_bg: if !enabled { .None } else { .Some(s4ts.look.ink(if main { look.key_low } else { look.chosen })) }
+        border_w: 1.0
+        border: .Some(s4ts.look.ink(if main { look.key } else { look.line }))
+        hover_border: if main { .Some(s4ts.look.ink(look.key_low)) } else { .None }
+        radius: 8.0
+    })
+    v.row(key, .{ w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, gap: 6.0, pad: ui.Insets.xy(14.0, 0.0), style }) { mut v =>
+        if glyph is .Some(g) {
+            v.image("icon", .{ w: 18.0, h: 18.0 }, art.icon(g, if enabled { look.soft } else { look.faint }, 18))
+            v.decorative()
+        }
+        words(mut v, "words", text, 14.0, face, rgb)
+    }
+    v.describe_label(text)
+    if enabled { v.on_click(move does) } else { v.describe(ui.DISABLED, "") }
+}
+
+/// A round button with an icon. Its tip is also its name.
+fn icon_button(mut v: ui.View<Msg>, art: Art, key: str, glyph: s4ts.look.Glyph, tip: str, enabled: bool, move does: Msg) {
+    let look = art.look
+    let style = v.style(.{ hover_bg: if enabled { .Some(s4ts.look.ink(look.hover)) } else { .None }, pressed_bg: if enabled { .Some(s4ts.look.ink(look.chosen)) } else { .None }, radius: 15.0 })
+    v.row(key, .{ w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .Center, style }) { mut v =>
+        v.image("icon", .{ w: 18.0, h: 18.0 }, art.icon(glyph, if enabled { look.soft } else { look.faint }, 18))
+        v.decorative()
+    }
+    v.describe_label(tip)
+    if enabled { v.on_click(move does) } else { v.describe(ui.DISABLED, "") }
+}
+
+/// Underlined words that lead somewhere.
+fn link(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, rgb: u32, move does: Msg) {
+    let color = s4ts.look.ink(rgb)
+    v.row(key, .{ w: .Hug, h: .Hug, pad: ui.Insets.xy(0.0, 2.0), style: v.style(.{ clip_children: true }) }) { mut v =>
+        let _ = v.paint_rect(.{ at: ui.Rect.new(0.0, -3.0, 4000.0, 1.0), fill: color, pin_y: .End })
+        words(mut v, "words", text, size, face, rgb)
+    }
+    v.describe_label(text)
+    v.on_click(move does)
+}
+
+/// Pages or sections to choose one of. The mark behind the chosen one flows over: its front leaves
+/// first, and its back catches up.
+fn tabs(mut v: ui.View<Msg>, art: Art, key: str, names: Vec<str>, now: u64, small: bool, choose: fn(u64) -> Msg) {
+    let look = art.look
+    let (size, face, side, high): (f32, u8, f32, f32) = if small { (13.0, s4ts.look.MEDIUM, 12.0, 28.0) } else { (15.0, s4ts.look.STRONG, 14.0, 35.0) }
+    let gap: f32 = 2.0
+    let starts: Vec<f32> = []
+    let ends: Vec<f32> = []
+    let x: f32 = 0.0
+    for name in names {
+        starts.push(x)
+        x += std.f32.ceil(v.measure_text(name, type_of(size, if small { s4ts.look.MEDIUM } else { face }))) + 2.0 * side
+        ends.push(x)
+        x += gap
+    }
+    v.stack(key, .{ w: .Fixed { pt: x - gap }, h: .Fixed { pt: high } }) { mut v =>
+        let from = v.spring("from", starts[now], motion.TRAIL)
+        let to = v.spring("to", ends[now], motion.TRAIL)
+        let _ = v.paint_rect(.{ at: ui.Rect.new(from, 0.0, std.f32.max(to - from, high), high), fill: s4ts.look.ink(look.chosen), radius: high / 2.0, border_w: 1.0, border_color: ui.Color.over_srgb(s4ts.look.ink(look.chosen), s4ts.look.ink(0xFFFFFF), if look.dark { 0.1 } else { 0.5 }) })
+        v.row("names", .{ w: .Fill, h: .Fill, gap }) { mut v =>
+            for i in 0..names.len() {
+                let on = i == now
+                let style = v.style(.{ color: .Some(s4ts.look.ink(if on { look.ink } else { look.soft })), hover_color: .Some(s4ts.look.ink(look.ink)), bg: .Some(ui.Color.clear()), corners: .Capsule, text_align: .Some(.Center), font: type_of(size, face) })
+                v.button_box(names[i], names[i], .Fixed { pt: ends[i] - starts[i] }, .Fixed { pt: high }, style, choose(i))
+                v.describe_radio(on)
+            }
+        }
+    }
+}
+
+/// Words and a switch, which are one target. The thumb is a drop that stretches on its way.
+fn switch(mut v: ui.View<Msg>, art: Art, key: str, text: str, on: bool, enabled: bool, move does: Msg) {
+    let look = art.look
+    v.row(key, .{ w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center }) { mut v =>
+        v.text_box("words", text, .Fill, .Hug, v.style(.{ color: .Some(s4ts.look.ink(if enabled { look.ink } else { look.faint })), font: type_of(14.0, s4ts.look.TEXT) }))
+        let flow = ui.clamp01(v.spring("flow", if on { 1.0 } else { 0.0 }, motion.SETTLE))
+        v.stack("track", .{ w: .Fixed { pt: 41.0 }, h: .Fixed { pt: 30.0 }, style: v.style(.{ opacity: if enabled { 1.0 } else { 0.5 } }) }) { mut v =>
+            let ground = ui.Color.over_srgb(s4ts.look.ink(look.field), s4ts.look.ink(look.key), flow)
+            let _ = v.paint_rect(.{ at: ui.Rect.new(0.5, 4.5, 38.0, 22.0), fill: ground, radius: 11.0, border_w: 1.2, border_color: s4ts.look.ink(if on { look.key } else { look.edge }) })
+            let long = 14.0 + 7.0 * std.f32.sin(3.14159265 * flow)
+            let _ = v.paint_rect(.{ at: ui.Rect.new(4.5 + (30.0 - long) * flow, 8.5, long, 14.0), fill: s4ts.look.ink(if on { look.key_ink } else { look.edge }), radius: 7.0 })
+        }
+        v.decorative()
+    }
+    v.describe_label(text)
+    v.describe_switch(on)
+    if enabled { v.on_click(move does) } else { v.describe(ui.DISABLED, "") }
+}
+
+/// Shows one of several choices, and opens a menu with all of them.
+fn picker(mut v: ui.View<Msg>, a: App, art: Art, key: str, choice: Choice, name: str, room: f32) {
+    let look = art.look
+    let from = v.scope_id().child(key)
+    let enabled = !a.busy()
+    let shown = choice.shown(choice.of(a.prefs.edits))
+    let open = a.menu is .Some(m) && m.of == .Values { choice }
+    let style = v.style(.{ bg: .Some(s4ts.look.ink(look.field)), border_w: 1.0, border: .Some(s4ts.look.ink(if open { look.focus } else if enabled { look.rim } else { look.line })), radius: 8.0 })
+    v.row(key, .{ w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, pad: ui.Insets { left: 11.0, top: 0.0, right: 7.0, bottom: 0.0 }, style }) { mut v =>
+        let font = type_of(14.0, s4ts.look.TEXT)
+        let text = fitted(mut v, shown, room - 50.0, font)
+        v.text_box("words", text, .Fill, .Hug, v.style(.{ color: .Some(s4ts.look.ink(if enabled { look.ink } else { look.faint })), font }))
+        v.image("arrow", .{ w: 18.0, h: 18.0 }, art.icon(.Chevron, if enabled { look.soft } else { look.faint }, 18))
+        v.decorative()
+    }
+    v.describe_label("$name: $shown")
+    if enabled { v.on_click(.Unfold { of: .Values { choice }, from }) } else { v.describe(ui.DISABLED, "") }
+}
+
+/// A line to drag along, with its number at the end.
+fn slider(mut v: ui.View<Msg>, a: App, art: Art, amount: Amount, name: str, room: f32) {
+    let look = art.look
+    let enabled = !a.busy()
+    let value = amount.of(a.prefs.edits)
+    let long = room - 54.0
+    v.row("slider", .{ w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 10.0 }) { mut v =>
+        let at = 8.0 + (long - 16.0) * amount.share(value)
+        v.stack("line", .{ w: .Fixed { pt: long }, h: .Fixed { pt: 30.0 }, style: v.style(.{ radius: 8.0, opacity: if enabled { 1.0 } else { 0.5 } }) }) { mut v =>
+            let _ = v.paint_rect(.{ at: ui.Rect.new(0.0, 13.5, long, 3.0), fill: s4ts.look.ink(look.rim), radius: 1.5 })
+            let _ = v.paint_rect(.{ at: ui.Rect.new(0.0, 13.5, at, 3.0), fill: s4ts.look.ink(look.soft), radius: 1.5 })
+            let _ = v.paint_rect(.{ at: ui.Rect.new(at - 8.0, 7.0, 16.0, 16.0), fill: s4ts.look.ink(look.key), radius: 8.0 })
+            v.spacer("room", .Fill, .Fill)
+        }
+        v.describe_label(name)
+        let (low, high) = amount.range()
+        v.describe_range(value.to_f32(), low.to_f32(), high.to_f32(), true, true)
+        if enabled {
+            v.on_click(.Nothing)
+            v.on_drag(|e| match e.kind {
+                .Start | .Move => .Some(.Slide { amount, value: amount.at(ui.clamp01((e.x - e.rect.x - 8.0) / (long - 16.0))) })
+                _ => .Some(.Slid)
+            })
+            for (key, by) in [(ui.KeyIn.Left, -1.0f64), (ui.KeyIn.Down, -1.0f64), (ui.KeyIn.Right, 1.0f64), (ui.KeyIn.Up, 1.0f64)] { v.on_key(key, .{}, .Slide { amount, value: amount.moved(value, by) }) }
+        }
+        v.text_box("number", amount.shown(value), .Fixed { pt: 44.0 }, .Hug, v.style(.{ color: .Some(s4ts.look.ink(look.soft)), font: type_of(13.0, s4ts.look.TEXT), text_align: .Some(.Right) }))
+    }
+}
+
+// Fields
+
+/// Its name in the page, so that the window can put the cursor there.
+fn Field.key(f: Field) -> str {
+    match f {
+        .Lines => "lines"
+        .Past => "past"
+        .Search => "search"
+        .Connect => "connect"
+        .Sixty => "sixty"
+        .ElevenKey => "eleven key"
+        .SixtyKey => "sixty key"
+        .HexModel => "hex model"
+        .Language => "language"
+        .Vocabulary => "vocabulary"
+        .Rules => "rules"
+        .Bind => "bind"
+    }
+}
+
+/// The space around the text of a field, where a click is meant for it too.
+@derive(Copy)
+struct Margins { left: f32, top: f32, right: f32 }
+
+/// Whether a field has a button that clears it.
+priv fn App.clears(a: App, f: Field) -> bool { f is .Past | .Search && !a.writing(f).text.is_empty() }
+
+fn App.margins(a: App, f: Field) -> Margins {
+    if f is .Lines { return Margins { left: 14.0, top: 15.0, right: 0.0 } }
+    if a.writing(f).many { return Margins { left: 12.0, top: 11.0, right: 12.0 } }
+    Margins { left: 10.0, top: 9.0, right: if a.clears(f) { 0.0 } else { 10.0 } }
+}
+
+/// How high the text of a field is, with these lines.
+priv fn Writing.tall(w: Writing, lines: u64) -> f32 { w.pitch() * lines.to_f32() }
+
+/// A field to type in. `lines` is how many it shows at least.
+fn field(mut v: ui.View<Msg>, a: App, art: Art, f: Field, name: str, hint: str, lines: u64, refused: bool) {
+    let look = art.look
+    let on = a.focus == .Some(f)
+    let w = a.writing(f)
+    let many = std.num.max(lines, w.height())
+    let m = a.margins(f)
+    let enabled = !a.busy() || f is .Lines | .Past
+    let edge = if refused { look.warn } else if on { look.focus } else if enabled { look.rim } else { look.line }
+    let style = v.style(.{ bg: .Some(s4ts.look.ink(look.field)), border_w: 1.0, border: .Some(s4ts.look.ink(edge)), radius: 8.0 })
+    let clears = a.clears(f)
+    v.row(f.key(), .{ w: .Fill, h: .Fixed { pt: w.tall(many) + 2.0 * m.top }, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: if clears { 6.0 } else { 0.0 }, bottom: 0.0 }, style }) { mut v =>
+        entry(mut v, a, art, f, w, name, hint, many, enabled)
+        if clears {
+            v.row("clear", .{ w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: v.style(.{ radius: 9.0, hover_bg: .Some(s4ts.look.ink(look.hover)) }) }) { mut v => words(mut v, "x", "×", 16.0, s4ts.look.TEXT, look.soft) }
+            v.describe_label("Clear")
+            v.on_click(.Clear { field: f })
+        }
+    }
+}
+
+/// The text of a field with its caret, and what is selected in it.
+fn entry(mut v: ui.View<Msg>, a: App, art: Art, f: Field, w: Writing, name: str, hint: str, lines: u64, enabled: bool) {
+    let m = a.margins(f)
+    let high = w.tall(lines)
+    v.row("text", .{ w: .Fill, h: .Fixed { pt: high + 2.0 * m.top }, pad: ui.Insets { left: m.left, top: m.top, right: m.right, bottom: m.top } }) { mut v =>
+        v.stack("seen", .{ w: .Fill, h: .Fixed { pt: high }, style: v.style(.{ clip_children: true }) }) { mut v => written(mut v, a, art, f, w, hint, lines, enabled) }
+    }
+    v.describe_label(name)
+    v.describe(if enabled { 0 } else { ui.DISABLED }, if w.secret { "" } else { w.text })
+    let (many, dragged) = (w.many, a.dragged == .Some(f))
+    if enabled { v.on_input(|move e| event_in(f, many, dragged, m, move e)) }
+    if f is .Search {
+        v.on_key(.Down, .{}, .Along { by: 1 })
+        v.on_key(.Up, .{}, .Along { by: -1 })
+    }
+}
+
+/// What is seen of the text.
+priv fn written(mut v: ui.View<Msg>, a: App, art: Art, f: Field, w: Writing, hint: str, lines: u64, enabled: bool) {
+    let look = art.look
+    let on = a.focus == .Some(f)
+    let pitch = w.pitch()
+    let font = type_of(w.size, s4ts.look.TEXT)
+    if on || !w.marks.is_empty() && f is .Lines {
+        for m in w.marks {
+            if m.row < w.top || m.row >= w.top + lines { continue }
+            let _ = v.paint_rect(.{ at: ui.Rect.new(m.from - w.left, (m.row - w.top).to_f32() * pitch, m.to - m.from, pitch), fill: ui.Color.over_srgb(s4ts.look.ink(look.field), s4ts.look.ink(look.focus), if on { 0.45 } else { 0.2 }) })
+        }
+    }
+    if w.text.is_empty() && w.composing.is_empty() { let _ = v.paint_text(hint, .{ at: ui.Rect.new(0.0, 0.0, 4000.0, pitch), color: s4ts.look.ink(look.soft), font }) }
+    else {
+        for i in w.top..std.num.min(w.rows.len(), w.top + lines) {
+            let _ = v.paint_text(w.line(w.rows[i]), .{ at: ui.Rect.new(-w.left, (i - w.top).to_f32() * pitch, 4000.0, pitch), color: s4ts.look.ink(if enabled { look.ink } else { look.faint }), font })
+        }
+    }
+    if on && a.caret && enabled && a.focused && w.row >= w.top {
+        let _ = v.paint_rect(.{ at: ui.Rect.new(std.f32.max(0.0, w.x - w.left - 0.5), (w.row - w.top).to_f32() * pitch + 1.0, 1.5, pitch - 2.0), fill: s4ts.look.ink(look.ink) })
+    }
+    v.spacer("room", .Fill, .Fill)
+}
+
+/// What an event in a field means.
+priv fn event_in(f: Field, many: bool, dragged: bool, m: Margins, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let (x, y, mods) = (e.x - m.left, e.y - m.top, e.mods)
+    match e.kind {
+        .Down { button, clicks } => if button is .Left { .Send(.Point { field: f, x, y, clicks, extend: mods.shift }) } else { .Pass }
+        .Move if dragged => .Send(.Point { field: f, x, y, clicks: 1, extend: true })
+        .Up { .. } | .Cancel if dragged => .Send(.Dropped)
+        .Key { key, .. } => if takes_key(key, mods, many) { .Send(.Key { field: f, key, mods }) } else { .Pass }
+        .Text { text } => .Send(.Text { field: f, text: text.clone() })
+        .Composing { text, .. } => .Send(.Composing { field: f, text: text.clone() })
+        .Focus => .Send(.Focused { field: f, on: true })
+        .Blur => .Send(.Focused { field: f, on: false })
+        _ => .Pass
+    }
+}

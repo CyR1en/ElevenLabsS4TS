@@ -1,0 +1,155 @@
+/// Speakers and microphones, and the virtual cables between S4TS and other apps.
+namespace s4ts.sound
+
+/// The cable that S4TS creates on Linux. Discord and browsers hide a sink's own monitor from their
+/// list of microphones, so its far end is a source of its own.
+pub const OWN: str = "S4TS Cable"
+const OWN_MICROPHONE: str = "S4TS Microphone"
+const NULL_SINK: str = " (null sink)"  // Marks other people's null sinks, whose names can be anything.
+
+/// The cable to get, and where, on systems that S4TS can't create one on.
+pub fn recommended() -> Option<(str, str)> {
+    match std.os.target() {
+        .Windows => .Some(("VB-CABLE", "https://vb-audio.com/Cable/"))
+        .MacOs => .Some(("BlackHole 2ch", "https://existential.audio/blackhole/"))
+        _ => .None
+    }
+}
+
+/// What may follow the start of a name.
+@derive(Copy)
+enum After { NoLetter, Twin }
+
+/// The start of an output's name, in which # is a number and ~ a space or a dash that may be missing.
+/// `far` is the recording device at the other end, where = is the text that matched. It is blank
+/// if the name alone doesn't tell.
+struct Kind {
+    start: str
+    after: After = .NoLetter
+    far: str = "="
+}
+
+/// The best one comes first.
+priv fn kinds() -> Vec<Kind> {
+    let all: Vec<Kind> = [
+        Kind { start: OWN, far: OWN_MICROPHONE }
+        Kind { start: "CABLE Input", far: "CABLE Output" }
+        Kind { start: "BlackHole 2ch" }
+        // On a Mac, both ends have the same name.
+        Kind { start: "VB-Cable", after: .Twin }
+        Kind { start: "CABLE In 16~ch", far: "CABLE Output" }
+    ]
+    for letter in ["A", "B", "C", "D"] {
+        all.push(.{ start: "VB-Cable~$letter", after: .Twin })
+        all.push(.{ start: "CABLE-$letter Input", far: "CABLE-$letter Output" })
+        all.push(.{ start: "CABLE-$letter In 16~ch", far: "CABLE-$letter Output" })
+    }
+    for kind in [
+        Kind { start: "Hi~Fi Cable Input", far: "Hi-Fi Cable Output" }
+        Kind { start: "BlackHole #ch" }
+        Kind { start: "Loopback Audio", after: .Twin }
+        Kind { start: "Loopback Audio #", after: .Twin }
+        Kind { start: "Soundflower (#ch)" }
+        Kind { start: "Line # (Virtual Audio Cable)" }
+        // The name of the input didn't change when the output got its new one.
+        Kind { start: "Voicemeeter Input", far: "Voicemeeter Out B1 or Voicemeeter Output" }
+        Kind { start: "Voicemeeter Aux Input", far: "Voicemeeter Out B2 or Voicemeeter Aux Output" }
+        Kind { start: "Voicemeeter VAIO3 Input", far: "Voicemeeter Out B3 or Voicemeeter VAIO3 Output" }
+    ] { all.push(kind.clone()) }
+    all
+}
+
+priv fn is_letter(name: str, at: u64) -> bool {
+    at < name.len() && (std.text.is_ascii_alnum(name.byte(at)) || name.byte(at) == 95 || name.byte(at) >= 128)
+}
+
+/// Where the text after a run of digits starts.
+priv fn past_digits(name: str, at: u64) -> u64 { std.text.skip_bytes(name, at, { c => std.text.is_ascii_digit(c) }) }
+
+/// Whether only the number that S4TS gives twins follows, such as " (2)".
+priv fn only_twin(name: str, at: u64) -> bool {
+    if at == name.len() { return true }
+    if !std.text.matches_at(name, at, " (") { return false }
+    let end = past_digits(name, at + 2)
+    end > at + 2 && end + 1 == name.len() && name.byte(end) == 41
+}
+
+/// The text at the start of a name that matches, or nothing.
+priv fn matched(name: str, kind: Kind) -> Option<str> {
+    let at: u64 = 0
+    for i in 0..kind.start.len() {
+        let want = kind.start.byte(i)
+        if want == 35 {
+            let end = past_digits(name, at)
+            if end == at { return .None }
+            at = end
+        } else if want == 126 {
+            if at < name.len() && (name.byte(at) == 32 || name.byte(at) == 45) { at += 1 }
+        } else {
+            if at >= name.len() || std.text.ascii_lower(name.byte(at)) != std.text.ascii_lower(want) { return .None }
+            at += 1
+        }
+    }
+    let good = match kind.after {
+        .NoLetter => !(is_letter(name, at - 1) && is_letter(name, at))
+        .Twin => only_twin(name, at)
+    }
+    if good { .Some(name[0..at].clone()) } else { .None }
+}
+
+/// Renamed, or heard wherever a mixer sends it: "My voice (2- VB-Audio Virtual Cable)".
+priv fn is_from_vb_audio(name: str) -> bool {
+    let at = std.text.find_fold_from(name, "VB-Audio ", 0) ?? return false
+    if at < 2 { return false }
+    let from = at
+    if name.byte(from - 1) == 32 { from -= 1 }
+    if name.byte(from - 1) == 45 {
+        from -= 1
+        while from > 0 && std.text.is_ascii_digit(name.byte(from - 1)) { from -= 1 }
+    } else {
+        from = at
+    }
+    from > 1 && name.byte(from - 1) == 40
+}
+
+/// The cable's rank, where a lower one is better, and the name of its far end.
+priv fn known(name: str) -> Option<(u64, str)> {
+    let all = kinds()
+    for rank in 0..all.len() {
+        if matched(name, all[rank]) is .Some(text) {
+            return .Some((rank, if all[rank].far == "=" { text } else { all[rank].far.clone() }))
+        }
+    }
+    let rank = all.len()
+    if is_from_vb_audio(name) { return .Some((rank, "")) }
+    // Never suggested, as many apps don't list the far end.
+    if (try std.text.rfind(name, NULL_SINK)) is .Ok(at) && at > 0 { return .Some((UNSUGGESTED, "Monitor of ${name[0..at]}")) }
+    // ALSA's own, whose ends are only numbered.
+    if name.starts_with("Loopback: ") { return .Some((UNSUGGESTED, "")) }
+    .None
+}
+
+const UNSUGGESTED: u64 = 1000
+
+/// Whether an output feeds another app's microphone.
+pub fn is_cable(name: str) -> bool { known(name) is .Some(_) }
+
+/// What the other app lists as the far end of a cable. Blank if that isn't known.
+pub fn cable_microphone(name: str) -> str {
+    let found = known(name) ?? return ""
+    found.1
+}
+
+/// The cable to suggest.
+pub fn best_cable(outputs: Vec<Device>) -> Option<Device> {
+    let best: Option<Device> = .None
+    let lowest = UNSUGGESTED
+    for output in outputs {
+        let found = known(output.label) ?? continue
+        if found.0 < lowest {
+            lowest = found.0
+            best = .Some(output.clone())
+        }
+    }
+    best
+}

@@ -1,0 +1,73 @@
+namespace s4ts.window
+
+/// An area in points, from the top left of the main display.
+@derive(Copy, Eq, Show)
+pub struct Area { pub left: i32, pub top: i32, pub width: i32, pub height: i32 }
+
+/// Where the window was, or where it goes.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub area: Option<Area> = .None
+    /// Whether it filled the display.
+    pub zoomed: bool = false
+}
+
+@derive(std.Json)
+struct SavedPlace { place: Vec<i64>, maximized: bool }
+
+pub const OPENING_WIDTH: i32 = 980
+pub const OPENING_HEIGHT: i32 = 720
+/// What a small display has left at 150 or 200 %.
+pub const LEAST_WIDTH: i32 = 800
+pub const LEAST_HEIGHT: i32 = 392
+
+/// What two areas share, as a number of points.
+priv fn shared(a: Area, b: Area) -> i64 {
+    let across = std.num.min(a.left + a.width, b.left + b.width) - std.num.max(a.left, b.left)
+    let down = std.num.min(a.top + a.height, b.top + b.height) - std.num.max(a.top, b.top)
+    if across <= 0 || down <= 0 { 0 } else { across.to_i64() * down.to_i64() }
+}
+
+/// The place for a window, title bar and all: the way it was left, and always within a display.
+/// The first of them is the main one.
+pub fn fit(left: Option<Area>, displays: Vec<Area>) -> Area {
+    let old = left ?? Area { left: 0, top: 0, width: OPENING_WIDTH, height: OPENING_HEIGHT }
+    if displays.is_empty() { return old }
+    let area = displays[0]
+    let best: i64 = 0
+    if left is .Some(_) {
+        for one in displays {
+            if shared(old, one) > best {
+                best = shared(old, one)
+                area = one
+            }
+        }
+    }
+    let width = std.num.max(LEAST_WIDTH, std.num.min(old.width, area.width))
+    let height = std.num.max(LEAST_HEIGHT, std.num.min(old.height, area.height))
+    let (x, y) = if best == 0 { (area.left + (area.width - width) / 2, area.top + (area.height - height) / 2) } else { (old.left, old.top) }
+    // The title bar matters most, so the top left corner is the last to give way.
+    Area {
+        left: std.num.max(area.left, std.num.min(x, area.left + area.width - width))
+        top: std.num.max(area.top, std.num.min(y, area.top + area.height - height))
+        width, height
+    }
+}
+
+/// The display that a point is on, or the main one.
+pub fn display_at(displays: Vec<Area>, x: i32, y: i32) -> Area {
+    for one in displays { if x >= one.left && x < one.left + one.width && y >= one.top && y < one.top + one.height { return one } }
+    if displays.is_empty() { Area { left: 0, top: 0, width: OPENING_WIDTH, height: OPENING_HEIGHT } } else { displays[0] }
+}
+
+pub fn read_place(text: str) -> Place {
+    let saved = std.json.decode<SavedPlace>(text) ?? return Place {}
+    if saved.place.len() != 4 { return Place {} }
+    for n in saved.place { if n > 99999 || n < -99999 { return Place {} } }
+    let area = Area { left: saved.place[0].to_i32(), top: saved.place[1].to_i32(), width: saved.place[2].to_i32(), height: saved.place[3].to_i32() }
+    Place { area: if area.width > 0 && area.height > 0 { .Some(area) } else { .None }, zoomed: saved.maximized }
+}
+
+pub fn write_place(area: Area, zoomed: bool) -> str {
+    std.json.encode(SavedPlace { place: [area.left.to_i64(), area.top.to_i64(), area.width.to_i64(), area.height.to_i64()], maximized: zoomed })
+}

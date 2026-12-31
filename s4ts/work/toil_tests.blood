@@ -1,0 +1,64 @@
+namespace s4ts.work
+
+priv fn wait_for(done: std.sync.Channel<Outcome>) -> str {
+    let outcome = done.recv() ?? return "closed"
+    match outcome {
+        .Listening { problem, .. } => "listening $problem"
+        .Heard { audio, problem, .. } => "heard ${audio.len()} $problem"
+        .Recognized { text, problem, .. } => "recognized $text$problem"
+        .Synthesized { audio, problem, .. } => "synthesized ${audio.len()} $problem"
+        .Played { problem, .. } => "played $problem"
+        .SampleHere { audio, .. } => "sample ${audio.len()}"
+        .SampleOver { problem, .. } => "over $problem"
+        .Devices { inputs, outputs, standard, .. } => "devices ${inputs.len()} ${outputs.len()} $standard"
+        .Keys { elevenlabs, .. } => "key ${elevenlabs.value}"
+        _ => "other"
+    }
+}
+
+test "workers do their jobs and say what came of them" {
+    let words = s4ts.trial.say(200, "{\"text\": \"Hello\"}")
+    provide { std.sys.Host, s4ts.system.Native, s4ts.trial.Script([words, s4ts.trial.give(s4ts.trial.mp3())]), s4ts.trial.Vault, s4ts.trial.Studio([s4ts.trial.device("Speakers", true)], [s4ts.trial.device("Mic", true)], .None), s4ts.system.Whisper.Live, std.tasks.PoolTasks } {
+        let microphone = std.sync.Channel.new<Job>(0)
+        let jobs = std.sync.Channel.new<Job>(0)
+        let done = std.sync.Channel.new<Outcome>(0)
+        let turns = Turns.new()
+        let shop = shop()
+        let settings = usual()
+        let keys = KeyRing { elevenlabs: "key" }
+        scope {
+            let one = fork { toil(microphone, done, shop, turns) }
+            let two = fork { toil(jobs, done, shop, turns) }
+            let flag = s4ts.system.Flag.new()
+            let _ = microphone.try_send(.Listen { job: 1, device: "", flag })
+            assert wait_for(done) == "listening "
+            let _ = microphone.try_send(.Hear { job: 1, flag })
+            assert wait_for(done) == "heard 1000 "
+            let _ = jobs.try_send(.Recognize { job: 1, audio: s4ts.trial.wav(1000), settings: settings.clone(), keys: keys.clone(), flag })
+            assert wait_for(done) == "recognized Hello"
+            let _ = jobs.try_send(.Synthesize { job: 1, text: "Hello", settings: settings.clone(), keys: keys.clone(), flag })
+            assert wait_for(done) == "synthesized 100 "
+            let _ = jobs.try_send(.Play { job: 1, audio: s4ts.trial.mp3(), device: "", volume: 0.5, flag })
+            assert wait_for(done) == "played "
+            let _ = jobs.try_send(.Sample { ticket: 1, address: "https://x", audio: [], volume: 0.5, flag })
+            assert wait_for(done) == "sample 100" && wait_for(done) == "over "
+            let _ = jobs.try_send(.Devices { ticket: 2 })
+            assert wait_for(done) == "devices 1 1 Speakers"
+            // Nothing comes of what was cancelled before it began.
+            flag.stop()
+            let _ = jobs.try_send(.Play { job: 1, audio: s4ts.trial.mp3(), device: "", volume: 0.5, flag })
+            let _ = jobs.try_send(.ReadKeys { environment: .{ elevenlabs: "mine" } })
+            assert wait_for(done) == "key mine"
+            microphone.close()
+            jobs.close()
+            one.join_ok()
+            two.join_ok()
+        }
+        let heard = s4ts.trial.Heard.log()
+        assert heard[0] == "listen to ''" && heard[1] == "heard" && heard.len() == 4
+        Turns.over(move turns)
+        std.sync.Channel.release(move microphone)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move done)
+    }
+}

@@ -1,0 +1,300 @@
+namespace s4ts.window
+
+/// How wide the names of the settings are.
+const TITLES: f32 = 142.0
+
+const SECTIONS: [Section; 5] = [.Voice, .Calls, .Shortcut, .Recognition, .Text]
+
+pub fn Section.title(s: Section) -> str {
+    match s {
+        .Voice => "Voice"
+        .Calls => "Calls and games"
+        .Shortcut => "Shortcut"
+        .Recognition => "Recognition"
+        .Text => "Text"
+    }
+}
+
+priv fn section_at(i: u64) -> Msg { .Settings { section: SECTIONS[i] } }
+
+fn settings_view(mut v: ui.View<Msg>, a: App, art: Art, wide: f32) {
+    let look = art.look
+    let room = wide - 201.0
+    v.col("page", .{ w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+        v.row("sections", .{ w: .Fill, h: .Hug, pad: ui.Insets { left: 2.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let names: Vec<str> = []
+            let now: u64 = 0
+            for i in 0..SECTIONS.len() {
+                names.push(SECTIONS[i].title())
+                if SECTIONS[i] == a.section { now = i }
+            }
+            tabs(mut v, art, "chips", names, now, true, section_at)
+        }
+        let (status, wrong) = a.prefs_status()
+        if !status.is_empty() {
+            v.row("status", .{ w: .Fill, h: .Hug, pad: ui.Insets { left: 14.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                prose(mut v, "words", status, 13.0, s4ts.look.TEXT, if wrong { look.warn } else { look.soft })
+                v.describe_live_polite()
+            }
+        }
+        scrolling(mut v, a, art, a.section.title(), a.prefs.bar) { mut v =>
+            v.col("settings", .{ w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets { left: 14.0, top: 10.0, right: 23.0, bottom: 14.0 } }) { mut v =>
+                match a.section {
+                    .Voice => voice_section(mut v, a, art, room)
+                    .Calls => calls_section(mut v, a, art)
+                    .Shortcut => shortcut_section(mut v, a, art, room)
+                    .Recognition => recognition_section(mut v, a, art, room)
+                    .Text => text_section(mut v, a, art, room)
+                }
+            }
+        }
+    }
+}
+
+// Building blocks
+
+/// One row: what it is on the left, its value on the right. `under` says more, or why it was refused.
+priv fn setting(mut v: ui.View<Msg>, art: Art, title: str, high: f32, body: |mut ui.View<Msg>| -> ()) {
+    let look = art.look
+    v.row(title, .{ w: .Fill, h: .Hug, gap: 16.0, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
+        v.row("title", .{ w: .Fixed { pt: TITLES }, h: .Fixed { pt: high }, align: .Center }) { mut v => words(mut v, "words", title, 14.0, s4ts.look.TEXT, look.ink) }
+        v.decorative()  // The control says it too.
+        v.col("value", .{ w: .Fill, h: .Hug, gap: 5.0 }) { mut v => body(mut v) }
+    }
+}
+
+priv fn hint(mut v: ui.View<Msg>, art: Art, key: str, text: str) { if !text.is_empty() { prose(mut v, key, text, 13.0, s4ts.look.TEXT, art.look.soft) } }
+
+priv fn warning(mut v: ui.View<Msg>, art: Art, key: str, text: str) {
+    if text.is_empty() { return }
+    prose(mut v, key, text, 13.0, s4ts.look.TEXT, art.look.warn)
+    v.describe_live_polite()
+}
+
+priv fn divider(mut v: ui.View<Msg>, art: Art, key: str) {
+    v.col(key, .{ w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, 6.0) }) { mut v => rule(mut v, art, "line") }
+}
+
+priv fn title(mut v: ui.View<Msg>, art: Art, key: str, text: str) {
+    words(mut v, key, text, 14.0, s4ts.look.STRONG, art.look.ink)
+    v.describe_heading()
+}
+
+priv fn choosing(mut v: ui.View<Msg>, a: App, art: Art, choice: Choice, room: f32, more: str) {
+    setting(mut v, art, choice.title(), 38.0) { mut v =>
+        picker(mut v, a, art, "picker", choice, choice.title(), room)
+        hint(mut v, art, "more", more)
+    }
+}
+
+priv fn sliding(mut v: ui.View<Msg>, a: App, art: Art, amount: Amount, name: str, low: str, high: str, room: f32) {
+    setting(mut v, art, name, 30.0) { mut v =>
+        v.col("both", .{ w: .Fill, h: .Hug }) { mut v =>
+            slider(mut v, a, art, amount, name, room)
+            if !low.is_empty() {
+                v.row("ends", .{ w: .Fill, h: .Hug, pad: ui.Insets { left: 0.0, top: 0.0, right: 54.0, bottom: 0.0 } }) { mut v =>
+                    words(mut v, "low", low, 13.0, s4ts.look.TEXT, art.look.soft)
+                    v.spacer("gap", .Fill, .Hug)
+                    words(mut v, "high", high, 13.0, s4ts.look.TEXT, art.look.soft)
+                }
+            }
+        }
+    }
+}
+
+priv fn secret(mut v: ui.View<Msg>, a: App, art: Art, service: s4ts.store.Service, f: Field) {
+    let name = "${service.title()} API key"
+    let kept = a.kept(service)
+    let fixed = kept is .Environment
+    setting(mut v, art, name, 36.0) { mut v =>
+        v.row("key", .{ w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            if fixed { still(mut v, art, "Set by ${service.variable()}", name) } else { field(mut v, a, art, f, name, "Paste your API key", 1, false) }
+            if kept is .System | .Memory { small_button(mut v, art, "remove", "Remove key", "Remove $name", !a.busy(), .RemoveKey { service }) }
+        }
+    }
+}
+
+/// A field that nobody can type in.
+priv fn still(mut v: ui.View<Msg>, art: Art, text: str, name: str) {
+    let look = art.look
+    let style = v.style(.{ bg: .Some(s4ts.look.ink(look.field)), border_w: 1.0, border: .Some(s4ts.look.ink(look.line)), radius: 8.0 })
+    v.row("still", .{ w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style }) { mut v => words(mut v, "words", text, 14.0, s4ts.look.TEXT, look.faint) }
+    v.describe_label("$name: $text")
+}
+
+/// A button in the shape of a section's name.
+priv fn small_button(mut v: ui.View<Msg>, art: Art, key: str, text: str, name: str, enabled: bool, move does: Msg) {
+    let look = art.look
+    let style = v.style(.{ hover_bg: if enabled { .Some(s4ts.look.ink(look.hover)) } else { .None }, pressed_bg: if enabled { .Some(s4ts.look.ink(look.chosen)) } else { .None }, corners: .Capsule })
+    v.row(key, .{ w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v => words(mut v, "words", text, 13.0, s4ts.look.MEDIUM, if enabled { look.soft } else { look.faint }) }
+    v.describe_label(name)
+    if enabled { v.on_click(move does) } else { v.describe(ui.DISABLED, "") }
+}
+
+// Sections
+
+priv fn voice_section(mut v: ui.View<Msg>, a: App, art: Art, room: f32) {
+    let e = a.prefs.edits.clone()
+    let eleven = e.provider == "elevenlabs"
+    choosing(mut v, a, art, .Provider, room, "")
+    if eleven || e.recognizer == "elevenlabs" { secret(mut v, a, art, .ElevenLabs, .ElevenKey) }
+    if !eleven { secret(mut v, a, art, .SixtyDb, .SixtyKey) }
+    sliding(mut v, a, art, .Volume, "Volume", "", "", room)
+    if !eleven { return }
+    divider(mut v, art, "rule")
+    choosing(mut v, a, art, .VoiceModel, room, "")
+    sliding(mut v, a, art, .Stability, "Delivery", "Expressive", "Steady", room)
+    if e.tts_model != "eleven_v3" { sliding(mut v, a, art, .Similarity, "Likeness", "Loose", "Close to the original", room) }
+    if e.tts_model == "eleven_flash_v2_5" || e.tts_model == "eleven_multilingual_v2" { sliding(mut v, a, art, .Speed, "Speed", "Slower", "Faster", room) }
+    hint(mut v, art, "note", match e.tts_model {
+        "eleven_v3" => "Eleven v3 has three deliveries, so the nearest one is used."
+        "eleven_v4" => "Eleven v4 uses the voice's natural speed."
+        "eleven_v4_turbo" => "Eleven v4 Turbo uses the voice's natural speed."
+        _ => ""
+    })
+}
+
+priv fn calls_section(mut v: ui.View<Msg>, a: App, art: Art) {
+    let look = art.look
+    words(mut v, "title", "Use your voice in a call or game", 20.0, s4ts.look.DISPLAY, look.ink)
+    v.describe_heading()
+    prose(mut v, "what", "A virtual cable carries sound from S4TS to the microphone input of another app, such as Discord.", 14.0, s4ts.look.TEXT, look.ink)
+    v.spacer("gap", .Fill, .Fixed { pt: 4.0 })
+    let steps = a.steps()
+    for i in 0..steps.len() {
+        let step = steps[i]
+        v.row_at("step", i, .{ w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+            v.row("badge", .{ w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 20.0 }, align: .Center }) { mut v =>
+                if step.done { v.image("done", .{ w: 18.0, h: 18.0 }, art.icon(.Done, if step.current { look.ink } else { look.soft }, 18)) }
+                else { words(mut v, "number", "${i + 1}", 14.0, s4ts.look.STRONG, if step.current { look.ink } else { look.soft }) }
+            }
+            v.describe_label("Step ${i + 1}${if step.done { ", done" } else { "" }}")
+            v.col("words", .{ w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                // Only the step to take next stands out.
+                prose(mut v, "title", step.title, if step.current { 14.0 } else { 13.0 }, if step.current { s4ts.look.STRONG } else { s4ts.look.TEXT }, if step.current { look.ink } else { look.soft })
+                hint(mut v, art, "note", step.note)
+                if !step.action.is_empty() {
+                    v.row("press", .{ w: .Fill, h: .Hug, pad: ui.Insets { left: 0.0, top: 5.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        let does = match i {
+                            0 => Msg.Cable
+                            1 => Msg.UseCable
+                            _ => Msg.MySpeakers
+                        }
+                        button(mut v, art, "action", step.action, if step.current && i < 2 { .Main } else { .Usual }, step.enabled && !a.busy(), .None, move does)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn shortcut_section(mut v: ui.View<Msg>, a: App, art: Art, room: f32) {
+    let mac = std.os.target() is .MacOs
+    setting(mut v, art, "Talk shortcut", 36.0) { mut v =>
+        bind_field(mut v, a, art)
+        hint(mut v, art, "how", "Works in any app. Click the field, then press the keys you want.${if std.os.target() is .Windows { " Use the left Alt key." } else { "" }}")
+        warning(mut v, art, "refused", a.prefs.told.shortcut)
+    }
+    if !a.shortcut_problem.is_empty() {
+        warning(mut v, art, "problem", a.shortcut_problem)
+        if mac { v.row("allow", .{ w: .Fill, h: .Hug }) { mut v => button(mut v, art, "allow", "Allow the shortcut…", .Usual, true, .None, .Allow { paste: false }) } }
+    }
+    choosing(mut v, a, art, .Activation, room, "")
+    divider(mut v, art, "rule")
+    let e = a.prefs.edits.clone()
+    switch(mut v, art, "overlay", "Show what's happening over other apps", e.overlay, !a.busy(), .Turn { what: .Overlay, on: !e.overlay })
+    switch(mut v, art, "tray", "Keep running in the ${if mac { "menu bar" } else { "system tray" }} when closed", e.tray, !a.busy(), .Turn { what: .Tray, on: !e.tray })
+}
+
+/// Takes a combination of keys instead of text.
+priv fn bind_field(mut v: ui.View<Msg>, a: App, art: Art) {
+    let look = art.look
+    let on = a.focus == .Some(.Bind)
+    let enabled = !a.busy()
+    let chord = (try s4ts.core.parse_chord(a.prefs.edits.shortcut)).ok() ?? .None
+    let known = if chord is .Some(c) { c.shown() } else { a.prefs.edits.shortcut.clone() }
+    let shown = if on { "Press the keys…" } else if known.is_empty() { "None" } else { known.clone() }
+    let edge = if !a.prefs.told.shortcut.is_empty() { look.warn } else if on { look.focus } else if enabled { look.rim } else { look.line }
+    let style = v.style(.{ bg: .Some(s4ts.look.ink(look.field)), border_w: 1.0, border: .Some(s4ts.look.ink(edge)), radius: 8.0 })
+    v.row("bind", .{ w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 }, style }) { mut v =>
+        v.row("text", .{ w: .Fill, h: .Fill, align: .Center }) { mut v => words(mut v, "words", shown, 14.0, s4ts.look.TEXT, if !enabled { look.faint } else if on || known.is_empty() { look.soft } else { look.ink }) }
+        v.describe_label("Talk shortcut: ${if known.is_empty() { "none" } else { known }}")
+        if enabled { v.on_input(binding) } else { v.describe(ui.DISABLED, "") }
+        if !known.is_empty() && enabled {
+            v.row("clear", .{ w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: v.style(.{ radius: 11.0, hover_bg: .Some(s4ts.look.ink(look.hover)) }) }) { mut v => words(mut v, "x", "×", 16.0, s4ts.look.TEXT, look.soft) }
+            v.describe_label("Clear the shortcut")
+            v.on_click(.Clear { field: .Bind })
+        }
+    }
+}
+
+priv fn binding(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let mods = e.mods
+    match e.kind {
+        .Down { .. } => .Take
+        .Key { key, .. } => if key is .Tab | .Escape { .Pass } else { .Send(.Key { field: .Bind, key, mods }) }
+        .Text { .. } | .Composing { .. } => .Take
+        .Focus => .Send(.Focused { field: .Bind, on: true })
+        .Blur => .Send(.Focused { field: .Bind, on: false })
+        _ => .Pass
+    }
+}
+
+priv fn recognition_section(mut v: ui.View<Msg>, a: App, art: Art, room: f32) {
+    let e = a.prefs.edits.clone()
+    choosing(mut v, a, art, .Recognizer, room, match e.recognizer {
+        "whisper" => "Your recordings stay on this computer. Larger models understand more but take longer."
+        "hex" => "Uses the Hex app installed on this computer."
+        _ => "Your recordings are sent to ElevenLabs. Your API key needs access to Speech to Text. Words to listen for cost extra."
+    })
+    match e.recognizer {
+        "whisper" => {
+            setting(mut v, art, "Whisper model", 38.0) { mut v =>
+                picker(mut v, a, art, "picker", .WhisperModel, "Whisper model", room)
+                let (state, text) = (a.prefs.model.state, a.prefs.model.text.clone())
+                if state is .Failed { warning(mut v, art, "state", text) } else { hint(mut v, art, "state", text) }
+                if state is .Missing | .Failed {
+                    v.row("get", .{ w: .Fill, h: .Hug }) { mut v => button(mut v, art, "get", if state is .Failed { "Try again" } else { "Download now" }, .Usual, !a.busy(), .None, .Download) }
+                }
+            }
+            choosing(mut v, a, art, .WhisperDevice, room, "")
+        }
+        "hex" => {
+            setting(mut v, art, "Hex model ID", 36.0) { mut v =>
+                field(mut v, a, art, .HexModel, "Hex model ID", "Use the model selected in Hex", 1, !a.prefs.told.hex_model.is_empty())
+                warning(mut v, art, "refused", a.prefs.told.hex_model)
+            }
+        }
+        _ => choosing(mut v, a, art, .ScribeModel, room, "")
+    }
+    setting(mut v, art, "Language code", 36.0) { mut v =>
+        field(mut v, a, art, .Language, "Language code", "Detect automatically", 1, !a.prefs.told.language.is_empty())
+        hint(mut v, art, "example", "For example en, es or ja.")
+        warning(mut v, art, "refused", a.prefs.told.language)
+    }
+    divider(mut v, art, "rule")
+    if e.recognizer != "hex" {
+        title(mut v, art, "words", "Words to listen for")
+        field(mut v, a, art, .Vocabulary, "Words to listen for", "Names or unusual words, one per line", 3, !a.prefs.told.vocabulary.is_empty())
+        warning(mut v, art, "words refused", a.prefs.told.vocabulary)
+        v.spacer("gap", .Fill, .Fixed { pt: 2.0 })
+    }
+    title(mut v, art, "changes", "Always change")
+    field(mut v, a, art, .Rules, "Always change", "eleven labs => ElevenLabs", 3, !a.prefs.told.replacements.is_empty())
+    warning(mut v, art, "changes refused", a.prefs.told.replacements)
+    hint(mut v, art, "how", "One change per line, before the words are spoken.")
+}
+
+priv fn text_section(mut v: ui.View<Msg>, a: App, art: Art, room: f32) {
+    let paste = a.prefs.edits.delivery == "paste"
+    choosing(mut v, a, art, .Delivery, room, if paste { "Use the talk shortcut, and keep the same window in front. Otherwise the text is copied." } else { "" })
+    if paste && std.os.target() is .MacOs {
+        v.row("allow", .{ w: .Fill, h: .Hug, pad: ui.Insets { left: TITLES + 16.0, top: 5.0, right: 0.0, bottom: 5.0 } }) { mut v => button(mut v, art, "allow", "Allow pasting…", .Usual, true, .None, .Allow { paste: true }) }
+    }
+    divider(mut v, art, "rule")
+    choosing(mut v, a, art, .HistoryDays, room, "Up to 100 lines of text, saved only on this computer. Recordings are never saved.")
+    divider(mut v, art, "rule 2")
+    title(mut v, art, "old", "Moving from S4TS 1")
+    hint(mut v, art, "why", "Bring over the voice and keys in your old config.txt.")
+    v.row("import", .{ w: .Fill, h: .Hug, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v => button(mut v, art, "import", "Import config.txt…", .Usual, !a.busy(), .None, .Import) }
+}

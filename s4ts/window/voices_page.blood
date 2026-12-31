@@ -1,0 +1,162 @@
+namespace s4ts.window
+
+/// How high a voice is in the list.
+const VOICE: f32 = 66.0
+
+priv fn key_store() -> str {
+    match std.os.target() {
+        .MacOs => "your Mac's Keychain"
+        .Windows => "Windows Credential Manager"
+        _ => "your system's key store"
+    }
+}
+
+/// The page to connect a service, then hear and choose voices.
+fn voices_view(mut v: ui.View<Msg>, a: App, art: Art, wide: f32) {
+    let look = art.look
+    v.col("page", .{ w: .Fill, h: .Fill, pad: ui.Insets { left: 14.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+        v.col("top", .{ w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            match a.voices_page() {
+                .Connect => connect_view(mut v, a, art)
+                .List => list_view(mut v, a, art, wide - 20.0)
+                .Sixty => sixty_view(mut v, a, art)
+            }
+        }
+        rule(mut v, art, "rule")
+        v.col("foot", .{ w: .Fill, h: .Hug, pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let quiet = !a.control.session.settings.speak
+            switch(mut v, art, "quiet", "Text only", quiet, !a.busy(), .TextOnly { on: !quiet })
+            words(mut v, "hint", "Write down what you say without speaking it.", 13.0, s4ts.look.TEXT, look.soft)
+        }
+    }
+}
+
+priv fn connect_view(mut v: ui.View<Msg>, a: App, art: Art) {
+    let look = art.look
+    let trying = a.voices.is_trying()
+    v.scroll("connect", .{ w: .Fill, h: .Fill }) { mut v =>
+        v.col("words", .{ w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets { left: 0.0, top: 16.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+            words(mut v, "title", "Connect ElevenLabs", 20.0, s4ts.look.DISPLAY, look.ink)
+            v.describe_heading()
+            prose(mut v, "why", "The voices come from your ElevenLabs account. Paste an API key, which works like a password for S4TS.", 14.0, s4ts.look.TEXT, look.ink)
+            v.row("key", .{ w: .Fill, h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                field(mut v, a, art, .Connect, "ElevenLabs API key", "Paste your API key", 1, false)
+                button(mut v, art, "join", if trying { "Connecting…" } else { "Connect" }, .Main, !trying && !a.busy(), .None, .Connect)
+            }
+            if !a.voices.trouble.is_empty() {
+                prose(mut v, "trouble", a.voices.trouble, 13.0, s4ts.look.TEXT, look.warn)
+                v.describe_live_polite()
+            }
+            v.row("links", .{ w: .Fill, h: .Hug, gap: 18.0 }) { mut v =>
+                link(mut v, "get", "Get an API key", 14.0, s4ts.look.MEDIUM, look.ink, .GetKey)
+                if a.voices.anyway { link(mut v, "anyway", "Save this key anyway", 14.0, s4ts.look.MEDIUM, look.ink, .SaveAnyway) }
+                if !a.control.keys.elevenlabs.is_empty() { link(mut v, "keep", "Keep the current key", 14.0, s4ts.look.MEDIUM, look.ink, .KeepKey) }
+            }
+            v.spacer("gap", .Fill, .Fixed { pt: 2.0 })
+            words(mut v, "rights", "When you create the key, turn on:", 13.0, s4ts.look.TEXT, look.soft)
+            v.col("access", .{ w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                for (what, how) in [("Text to Speech", "Access"), ("Voices", "Read"), ("Speech to Text", "Access, only for Scribe speech recognition")] {
+                    v.row(what, .{ w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                        v.text_box("what", what, .Fixed { pt: 125.0 }, .Hug, v.style(.{ color: .Some(s4ts.look.ink(look.ink)), font: type_of(14.0, s4ts.look.TEXT) }))
+                        words(mut v, "how", how, 13.0, s4ts.look.TEXT, look.soft)
+                    }
+                }
+            }
+            prose(mut v, "kept", "S4TS keeps the key in ${key_store()}.", 13.0, s4ts.look.TEXT, look.soft)
+            if a.voices.trouble.is_empty() { prose(mut v, "next", "Next: hear your voices, choose one, and use it in a call or game.", 14.0, s4ts.look.TEXT, look.ink) }
+        }
+    }
+}
+
+priv fn sixty_view(mut v: ui.View<Msg>, a: App, art: Art) {
+    let look = art.look
+    v.col("sixty page", .{ w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets { left: 0.0, top: 22.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        words(mut v, "title", "60dB voice", 20.0, s4ts.look.DISPLAY, look.ink)
+        v.describe_heading()
+        prose(mut v, "why", "Enter the ID of the voice to use from your 60dB account.", 14.0, s4ts.look.TEXT, look.ink)
+        v.row("voice", .{ w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            field(mut v, a, art, .Sixty, "60dB voice ID", "60dB voice ID", 1, false)
+            button(mut v, art, "use", "Use voice", .Main, !a.busy(), .None, .UseSixty)
+        }
+        if a.control.keys.sixtydb.is_empty() && a.keys_read { prose(mut v, "missing", "Add your 60dB key in Settings.", 13.0, s4ts.look.TEXT, look.warn) }
+        link(mut v, "change", "Change service or key", 14.0, s4ts.look.MEDIUM, look.ink, .Settings { section: .Voice })
+    }
+}
+
+priv fn list_view(mut v: ui.View<Msg>, a: App, art: Art, wide: f32) {
+    let look = art.look
+    v.row("find", .{ w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        field(mut v, a, art, .Search, "Search voices", "Search voices or paste a voice ID", 1, false)
+        icon_button(mut v, art, "reload", .Retry, "Reload voices", !a.voices.is_loading(), .Reload)
+    }
+    let (status, wrong) = a.voices_status()
+    if !status.is_empty() {
+        prose(mut v, "status", status, 13.0, s4ts.look.TEXT, if wrong { look.warn } else { look.soft })
+        v.describe_live_polite()
+    }
+    if a.may_change_key() { link(mut v, "another", "Change key", 14.0, s4ts.look.MEDIUM, look.ink, .ChangeKey) }
+    let used = if a.control.session.settings.speak { a.control.session.settings.voice_id.clone() } else { "" }
+    let count = a.voices.rows.len()
+    let (first, end) = a.rows_in_sight()
+    scrolling(mut v, a, art, "list", a.voices.bar) { mut v =>
+        v.col("rows", .{ w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets { left: 0.0, top: first.to_f32() * VOICE + 1.0, right: 19.0, bottom: (count - end).to_f32() * VOICE + 1.0 } }) { mut v =>
+            for i in first..end { voice_row(mut v, a, art, i, a.voices.rows[i], a.voices.rows[i].id == used, wide - 19.0) }
+        }
+    }
+}
+
+/// Only what can be seen is drawn, and a little more.
+fn App.rows_in_sight(a: App) -> (u64, u64) {
+    let count = a.voices.rows.len()
+    let bar = a.voices.bar
+    let high = if bar.height > 0.0 { bar.height } else { a.height }
+    let first = std.num.min(count, std.f32.max(0.0, std.f32.floor(bar.y / VOICE) - 2.0).to_u64())
+    (first, std.num.min(count, std.f32.ceil((bar.y + high) / VOICE).to_u64() + 3))
+}
+
+priv fn voice_row(mut v: ui.View<Msg>, a: App, art: Art, at: u64, voice: s4ts.voice.Voice, chosen: bool, wide: f32) {
+    let look = art.look
+    let (name, inside) = s4ts.voice.split_name(voice.name)
+    let about = if inside.is_empty() { voice.about.clone() } else { inside }
+    // What Enter in the search would take.
+    let on = a.focus == .Some(.Search) && a.voices.on == at && (at > 0 || !a.fields.search.trimmed().is_empty())
+    let id = v.id_at("voice", at)
+    let hover = v.hover_within(id)
+    let ground = if chosen { s4ts.look.ink(look.chosen) } else { ui.Color.clear() }
+    let style = v.style(.{ bg: .Some(ground), hover_bg: .Some(s4ts.look.ink(if chosen { look.chosen } else { look.hover })), border_w: 1.0, border: .Some(if on { s4ts.look.ink(look.focus) } else { ui.Color.clear() }), radius: 10.0 })
+    v.row_at("voice", at, .{ w: .Fill, h: .Fixed { pt: VOICE - 2.0 }, align: .Center, gap: 14.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 10.0, bottom: 0.0 }, style }) { mut v =>
+        engraving(mut v, art, "mark", s4ts.look.figure(voice.name), 46)
+        v.col("words", .{ w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            let room = wide - 9.0 - 46.0 - 14.0 - 54.0
+            elided(mut v, "name", name, "", room, 15.0, s4ts.look.STRONG, look.ink)
+            if !about.is_empty() { elided(mut v, "about", about, "", room, 13.0, s4ts.look.TEXT, look.soft) }
+        }
+        if !voice.sample.is_empty() {
+            let playing = a.voices.playing == voice.id
+            v.row("sample", .{ w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: v.style(.{ hover_bg: .Some(s4ts.look.ink(look.panel)), radius: 18.0 }) }) { mut v =>
+                v.image("icon", .{ w: 18.0, h: 18.0 }, art.icon(if playing { .Stop } else { .Play }, if hover || playing { look.ink } else { look.soft }, 18))
+                v.decorative()
+            }
+            v.describe_label(if playing { "Stop" } else { "Hear a sample of $name" })
+            v.on_click(.Sample { id: voice.id.clone() })
+            around(mut v, at)
+        }
+    }
+    v.describe_label("$name${if about.is_empty() { "" } else { ", $about" }}${if chosen { ", in use" } else { "" }}")
+    if a.busy() { v.describe(ui.DISABLED, "") }
+    else {
+        v.on_click(.UseVoice { id: voice.id.clone() })
+        v.on_key(.Space, .{}, .Sample { id: voice.id.clone() })
+        around(mut v, at)
+    }
+}
+
+/// The list is one stop for Tab. The arrow keys go through it.
+priv fn around(mut v: ui.View<Msg>, at: u64) {
+    v.on_key(.Down, .{}, .Roam { to: at.to_i64() + 1 })
+    v.on_key(.Up, .{}, .Roam { to: at.to_i64() - 1 })
+    v.on_key(.Home, .{}, .Roam { to: 0 })
+    v.on_key(.End, .{}, .Roam { to: 1000000 })
+    v.on_key(.Tab, .{}, .Beyond { down: true })
+    v.on_key(.Tab, .{ shift: true }, .Beyond { down: false })
+}

@@ -1,0 +1,52 @@
+namespace s4ts.voice
+
+struct Ask { text: str = " Hello ", voice: str = "", key: str = " key\n" }
+fn speech(ask: Ask) -> Vec<u8> needs { s4ts.system.Web } fails { s4ts.core.Trouble } {
+    synthesize_sixtydb(ask.key, ask.text, ask.voice, s4ts.system.NEVER)?
+}
+
+fn coded(audio: Vec<u8>) -> str { "{\"audio_base64\":\"${std.enc.base64_str(audio, .Standard)}\"}" }
+
+test "60dB gets the request in its documentation" {
+    provide { s4ts.trial.Script([s4ts.trial.say(200, coded(s4ts.trial.wav(100)))]) } {
+        assert speech(Ask {})? == s4ts.trial.wav(100)
+        let _ = speech(voice: "mine")?
+        let asked = s4ts.trial.Asked.asked()
+        assert asked[0].url == "https://api.60db.ai/tts-synthesize"
+        assert asked[0].headers == ["Authorization: Bearer key", "Content-Type: application/json"]
+        assert std.text.from_utf8_lossy(asked[0].body) == "{\"text\":\"Hello\",\"voice_id\":\"$SIXTYDB_VOICE\",\"audio_config\":{\"audio_encoding\":\"LINEAR16\",\"sample_rate_hertz\":24000},\"timestamp_type\":\"NONE\",\"audio_enhance\":false}"
+        assert std.text.from_utf8_lossy(asked[1].body).contains("\"voice_id\":\"mine\"")
+        assert (try speech(key: "")).is_err() && (try speech(key: "a b")).is_err()
+        assert (try speech(text: "")).is_err() && (try speech(text: "x".repeat(5001))).is_err()
+        assert s4ts.trial.Asked.asked().len() == 2
+    }
+}
+
+test "60dB's failures say what to do" {
+    for (turn, part) in [
+        (s4ts.trial.say(400, "key"), "Check the voice ID")
+        (s4ts.trial.say(401, ""), "rejected the API key")
+        (s4ts.trial.say(402, ""), "out of credits")
+        (s4ts.trial.say(403, ""), "not allowed")
+        (s4ts.trial.say(404, ""), "could not find that voice")
+        (s4ts.trial.say(413, ""), "too long")
+        (s4ts.trial.say(429, ""), "rate limiting")
+        (s4ts.trial.say(500, ""), "HTTP 500")
+        (s4ts.trial.say(302, ""), "HTTP 302")
+        (s4ts.trial.fall(.Offline), "Could not connect")
+        (s4ts.trial.fall(.TimedOut), "too long to respond")
+        (s4ts.trial.fall(.TooBig), "more audio than expected")
+        (s4ts.trial.fall(.Lost), "was lost")
+        (s4ts.trial.say(200, "[]"), "any playable audio")
+        (s4ts.trial.say(200, "{}"), "any playable audio")
+        (s4ts.trial.say(200, r#"{"audio_base64":"?"}"#), "any playable audio")
+        (s4ts.trial.say(200, coded(s4ts.trial.wav(44))), "any playable audio")
+        (s4ts.trial.say(200, coded(s4ts.trial.mp3())), "any playable audio")
+    ] {
+        provide { s4ts.trial.Script([turn.clone()]) } {
+            let why = try { let _ = speech(Ask {})?; "" } catch { s4ts.core.Trouble { message } => message }
+            assert why.contains(part)
+            assert s4ts.trial.Asked.asked().len() == 1
+        }
+    }
+}

@@ -1,0 +1,267 @@
+namespace s4ts.voice
+
+const HOST: str = "https://api.elevenlabs.io"
+pub const MOST_AUDIO: u64 = 26214400
+const MOST_ANSWER: u64 = 33554432
+const MOST_SAMPLE: u64 = 8388608
+const MOST_PAGES: u64 = 50
+const MOST_TERMS: u64 = 1000
+
+const BAD_KEY: str = "ElevenLabs rejected the API key. It may be incomplete, expired or deleted."
+const NO_ACCESS: str = "Your ElevenLabs plan or API key does not allow this voice, model or feature."
+const BLOCKED: str = "ElevenLabs has paused free use here because of unusual activity. A VPN or proxy can cause that. Turn it off, or use a paid plan."
+const NO_CREDITS: str = "Your ElevenLabs account does not have enough credits."
+const BAD_VOICE: str = "ElevenLabs could not find that voice. Choose another one."
+const BAD_MODEL: str = "ElevenLabs does not support that model for this request. Choose another one."
+const BAD_AUDIO: str = "ElevenLabs could not read the recording. Try recording again."
+const LATE: str = "ElevenLabs took too long to respond. Try again."
+const OFFLINE: str = "The connection to ElevenLabs failed. Check your internet connection."
+const UNEXPECTED: str = "ElevenLabs returned an unexpected response. Try again later."
+
+/// Whether this means that the key itself is no good, whatever it is used for.
+pub fn is_bad_key(message: str) -> bool { message == BAD_KEY }
+
+/// What a request needs, as the key's page on elevenlabs.io names it.
+@derive(Copy)
+enum Need { Voices, Listening, Speaking }
+
+priv fn no_permission(detail: std.json.Value, need: Need) -> str {
+    // The server names the permission in the API's own words.
+    let text = said(detail, "message")
+    let named = ""
+    if (try std.text.find(text, "permission ")) is .Ok(at) {
+        let from = at + 11
+        let to = std.text.skip_bytes(text, from, { c => std.text.is_ascii_alnum(c) || c == 95 })
+        let word = text[from..to]
+        if word.contains("_") { named = word }
+    }
+    let known: Option<Need> = match named {
+        "" => .Some(need)
+        "voices_read" => .Some(.Voices)
+        "speech_to_text" => .Some(.Listening)
+        "text_to_speech" => .Some(.Speaking)
+        _ => .None
+    }
+    let (name, access) = match known {
+        .Some(.Voices) => ("Voices", "Read")
+        .Some(.Listening) => ("Speech to Text", "Access")
+        .Some(.Speaking) => ("Text to Speech", "Access")
+        .None => return NO_ACCESS
+    }
+    "Your ElevenLabs API key has no access to $name. On elevenlabs.io, open API Keys, edit the key and set $name to $access."
+}
+
+/// What went wrong, without the server's own words, as those can hold what was sent.
+priv fn refusal(answer: s4ts.system.Answer, need: Need) -> str {
+    if (try std.json.Value.parse_bytes(answer.body)) is .Ok(body) {
+        if body.get_view("detail") is .Some(detail) {
+            for code in [said(detail, "code"), said(detail, "status")] {
+                match code {
+                    // The first is older, and comes with a 401.
+                    "missing_permissions" | "insufficient_permissions" => return no_permission(detail, need)
+                    "insufficient_credits" | "quota_exceeded" => return NO_CREDITS
+                    "detected_unusual_activity" => return BLOCKED
+                    "voice_not_found" | "invalid_voice_id" => return BAD_VOICE
+                    "model_not_found" | "unsupported_model" => return BAD_MODEL
+                    "invalid_audio" | "invalid_audio_format" => return BAD_AUDIO
+                    "audio_too_short" => return "The recording is too short. Try again."
+                    "audio_too_long" => return "The recording is too long."
+                    _ => {}
+                }
+            }
+        }
+    }
+    match answer.status {
+        401 => BAD_KEY
+        402 => NO_CREDITS
+        403 => NO_ACCESS
+        408 => LATE
+        413 => "The request is too large for ElevenLabs."
+        429 => "ElevenLabs is busy or your request limit was reached. Wait a moment and try again."
+        s if s >= 500 => "ElevenLabs is having problems. Try again later."
+        s if s >= 400 => "ElevenLabs rejected the request. Check the voice, model and settings."
+        _ => UNEXPECTED
+    }
+}
+
+/// Requests cost money, so none is ever sent twice.
+priv fn call(key: str, request: s4ts.system.Request, need: Need, flag: s4ts.system.Flag) -> Vec<u8> needs { s4ts.system.Web } fails { s4ts.core.Trouble } {
+    let secret = key.trim()
+    if secret.is_empty() { fail trouble("Enter your ElevenLabs API key.") }
+    if !is_key(secret) { fail trouble(BAD_KEY) }
+    let full = request.clone()
+    full.headers.push("xi-api-key: $secret")
+    let answer = try { s4ts.system.Web.ask(full, flag)? } catch {
+        s4ts.system.NoAnswer.TimedOut => fail trouble(LATE)
+        s4ts.system.NoAnswer.TooBig => fail trouble(UNEXPECTED)
+        _ => fail trouble(OFFLINE)
+    }
+    if answer.status != 200 { fail trouble(refusal(answer, need)) }
+    answer.body
+}
+
+/// Describes a voice in a few words, such as "British male, calm".
+priv fn about(voice: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    if voice.get_view("labels") is .Some(labels) {
+        let who = s4ts.core.flat("${said(labels, "accent")} ${said(labels, "gender")}")
+        if !who.is_empty() { parts.push(who) }
+        let style = s4ts.core.flat(said(labels, "descriptive"))
+        if style.is_empty() { style = s4ts.core.flat(said(labels, "description")) }
+        if !style.is_empty() { parts.push(style) }
+    }
+    let text = std.text.join(parts, ", ")
+    if text.is_empty() { text = s4ts.core.flat(said(voice, "description")) }
+    text = text.replace("_", " ")
+    if std.text.char_count(text) > 160 { text = "${s4ts.core.beginning(text, 159).trim_end()}…" }
+    s4ts.core.capital(text)
+}
+
+/// The voices of the account.
+pub fn list_voices(key: str, flag: s4ts.system.Flag) -> Vec<Voice> needs { s4ts.system.Web } fails { s4ts.core.Trouble } {
+    let voices: Vec<Voice> = []
+    let known: std.Set<str> = std.Set.new()
+    let tokens: std.Set<str> = std.Set.new()
+    let token = ""
+    for _ in 0..MOST_PAGES {
+        let next = if token.is_empty() { "" } else { "&next_page_token=${escape(token)}" }
+        let body = call(key, .{ url: "$HOST/v2/voices?page_size=100&include_total_count=false$next", most: MOST_ANSWER }, .Voices, flag)?
+        let page = std.json.Value.parse_bytes(body) catch { _ => fail trouble(UNEXPECTED) }
+        let listed = page.get_view("voices") ?? fail trouble(UNEXPECTED)
+        if !listed.is_array() { fail trouble(UNEXPECTED) }
+        for i in 0..listed.len() {
+            let voice = listed.at_view(i) ?? break
+            let id = said(voice, "voice_id")
+            if id.is_empty() || !known.insert(id.clone()) { continue }
+            let name = s4ts.core.flat(said(voice, "name"))
+            voices.push(.{ name: if name.is_empty() { id.clone() } else { name }, about: about(voice), sample: said(voice, "preview_url"), id })
+        }
+        token = said(page, "next_page_token")
+        let more = if page.get_view("has_more") is .Some(value) { value.as_bool() ?? false } else { false }
+        if !more || token.is_empty() || !tokens.insert(token.clone()) { break }
+    }
+    voices
+}
+
+/// For a value in an address.
+priv fn escape(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if std.text.is_ascii_alnum(c) || c == 45 || c == 95 || c == 46 || c == 126 {
+            std.text.push_byte(mut out, c)
+        } else {
+            out.push("%")
+            for digit in [c >> 4, c & 15] { std.text.push_byte(mut out, if digit < 10 { 48 + digit } else { 55 + digit }) }
+        }
+    }
+    out
+}
+
+/// A voice's public sample. It is free, and is sent no key.
+pub fn sample(address: str, flag: s4ts.system.Flag) -> Vec<u8> needs { s4ts.system.Web } fails { s4ts.core.Trouble } {
+    if !address.starts_with("https://") { fail trouble("This voice has no sample to play.") }
+    let answer = try { s4ts.system.Web.ask(.{ url: address.clone(), follow: true, quiet: 20, total: 60, most: MOST_SAMPLE }, flag)? } catch {
+        s4ts.system.NoAnswer.TooBig => fail trouble("The sample could not be played.")
+        _ => fail trouble("The sample could not be downloaded. Try again.")
+    }
+    if answer.status != 200 { fail trouble("The sample could not be downloaded. Try again.") }
+    answer.body
+}
+
+/// Terms that Scribe should expect, each once.
+priv fn terms(vocabulary: Vec<str>) -> Vec<str> fails { s4ts.core.Trouble } {
+    let result: Vec<str> = []
+    for term in vocabulary {
+        let term = s4ts.core.flat(term)
+        if term.is_empty() || result.contains(term) { continue }
+        let odd = false
+        for bad in ["<", ">", "{", "}", "[", "]", "\\"] { odd = odd || term.contains(bad) }
+        if odd || std.text.char_count(term) > 50 || std.text.count(term, " ") > 4 {
+            fail trouble("Vocabulary entry \"${s4ts.core.beginning(term, 50)}\" is not allowed. Use up to 5 words and 50 characters, without brackets or backslashes.")
+        }
+        result.push(term)
+        if result.len() > MOST_TERMS { fail trouble("The vocabulary is limited to 1,000 entries.") }
+    }
+    result
+}
+
+/// The text in a WAV or MP3 recording. Silence gives a blank one. A blank language means that Scribe
+/// finds it out, and any vocabulary costs 20% more.
+pub fn transcribe(key: str, audio: Vec<u8>, model: str, language: str, vocabulary: Vec<str>, flag: s4ts.system.Flag) -> str needs { s4ts.system.Web } fails { s4ts.core.Trouble } {
+    if model != "scribe_v3" && model != "scribe_v2" { fail trouble("Choose a supported speech-to-text model.") }
+    if audio.is_empty() { fail trouble("The recording is empty.") }
+    if audio.len() > MOST_AUDIO { fail trouble("The recording is too long.") }
+    let (name, kind) = if is_wav(audio) { ("speech.wav", "audio/wav") }
+        else if is_mp3(audio) { ("speech.mp3", "audio/mpeg") }
+        else { fail trouble("The recording must be a WAV or MP3 file.") }
+    // Otherwise "(laughter)" would be read aloud.
+    let fields: Vec<(str, str)> = [("model_id", model.clone()), ("tag_audio_events", "false"), ("timestamps_granularity", "none")]
+    let language = std.text.lower(language.trim())
+    if !language.is_empty() {
+        let good = language.len() == 2 || language.len() == 3
+        for i in 0..language.len() { good = good && std.text.is_ascii_lower(language.byte(i)) }
+        if !good { fail trouble("Use a two or three letter language code, such as en.") }
+        fields.push(("language_code", language))
+    }
+    for term in terms(vocabulary)? { fields.push(("keyterms", term.clone())) }
+
+    let boundary = "s4ts-${std.enc.hex_32(std.crypto.sha256(audio))}"
+    let body: Vec<u8> = Vec.with_capacity(audio.len() + 4096)
+    for (field, value) in fields {
+        body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"$field\"\r\n\r\n$value\r\n")
+    }
+    body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$name\"\r\nContent-Type: $kind\r\n\r\n")
+    body.push_bytes(audio)
+    body.push_str("\r\n--$boundary--\r\n")
+    let answer = call(key, .{ url: "$HOST/v1/speech-to-text", headers: ["Content-Type: multipart/form-data; boundary=$boundary"], body, quiet: 120, most: MOST_ANSWER }, .Listening, flag)?
+    let result = std.json.Value.parse_bytes(answer) catch { _ => fail trouble(UNEXPECTED) }
+    let text = result.get_view("text") ?? fail trouble(UNEXPECTED)
+    let text = text.as_str() ?? fail trouble(UNEXPECTED)
+    text.trim()
+}
+
+/// How a voice speaks. Not every model knows all of these.
+@derive(Copy)
+pub struct Manner {
+    pub stability: f64 = 0.5
+    pub similarity: f64 = 0.75
+    pub speed: f64 = 1.0
+}
+
+/// Whether a model applies similarity, and whether it applies speed.
+pub fn model_knows(model: str) -> Option<(bool, bool)> {
+    match model {
+        "eleven_flash_v2_5" | "eleven_multilingual_v2" => .Some((true, true))
+        "eleven_v3" => .Some((false, false))
+        "eleven_v4_turbo" | "eleven_v4" => .Some((true, false))
+        _ => .None
+    }
+}
+
+/// The text as speech, in an MP3 file.
+pub fn synthesize(key: str, text: str, voice: str, model: str, manner: Manner, flag: s4ts.system.Flag) -> Vec<u8> needs { s4ts.system.Web } fails { s4ts.core.Trouble } {
+    let (similarity, speed) = model_knows(model) ?? fail trouble("Choose a supported text-to-speech model.")
+    let text = text.trim()
+    if text.is_empty() { fail trouble("There is no text to speak.") }
+    if std.text.char_count(text) > s4ts.core.MOST_TEXT { fail trouble("The text is too long. The limit is 5,000 characters.") }
+    // It becomes a part of the address.
+    let good = !voice.is_empty() && voice.len() <= 64
+    for i in 0..voice.len() { good = good && (std.text.is_ascii_alnum(voice.byte(i)) || voice.byte(i) == 45 || voice.byte(i) == 95) }
+    if !good { fail trouble("Choose a valid voice.") }
+    let m = manner
+    if !(m.stability >= 0.0 && m.stability <= 1.0 && m.similarity >= 0.0 && m.similarity <= 1.0) {
+        fail trouble("Stability and similarity must be between 0 and 1.")
+    }
+    if !(m.speed >= 0.7 && m.speed <= 1.2) { fail trouble("Speed must be between 0.7 and 1.2.") }
+
+    // Version 3 only knows three steps, and can refuse what is between them.
+    let stability = if model != "eleven_v3" { m.stability } else if m.stability <= 0.25 { 0.0 } else if m.stability < 0.75 { 0.5 } else { 1.0 }
+    let settings = "\"stability\":${std.json.encode(stability)}"
+    if similarity { settings.push(",\"similarity_boost\":${std.json.encode(m.similarity)}") }
+    if speed { settings.push(",\"speed\":${std.json.encode(m.speed)}") }
+    let body = "{\"text\":${std.json.encode(text)},\"model_id\":\"$model\",\"voice_settings\":{$settings}}"
+    let audio = call(key, .{ url: "$HOST/v1/text-to-speech/$voice?output_format=mp3_44100_128", headers: ["Content-Type: application/json", "Accept: audio/mpeg"], body: std.bytes.of_str(body), quiet: 120, most: MOST_ANSWER }, .Speaking, flag)?
+    if !is_mp3(audio) { fail trouble(UNEXPECTED) }
+    audio
+}

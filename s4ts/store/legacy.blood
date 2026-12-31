@@ -1,0 +1,65 @@
+namespace s4ts.store
+
+/// What the config.txt of S4TS 1 says, and nothing that it doesn't. It named audio devices only by
+/// their labels, so those are left out.
+@derive(Eq)
+pub struct Legacy {
+    pub provider: Option<str> = .None
+    pub sixtydb_voice: Option<str> = .None
+    pub voice: Option<str> = .None
+    pub speak: Option<bool> = .None
+    pub elevenlabs_key: str = ""
+    pub sixtydb_key: str = ""
+}
+
+/// The settings with what was found.
+pub fn Legacy.apply(l: Legacy, settings: s4ts.core.Settings) -> s4ts.core.Settings {
+    let s = settings.clone()
+    if l.provider is .Some(id) { s.provider = id.clone() }
+    if l.sixtydb_voice is .Some(id) { s.sixtydb_voice_id = id.clone() }
+    if l.voice is .Some(name) {
+        s.voice_name = name.clone()
+        s.voice_id = ""
+    }
+    if l.speak is .Some(speak) { s.speak = speak }
+    s
+}
+
+pub fn read_legacy(path: str) -> Legacy needs { std.sys.Fs } fails { s4ts.core.Trouble } {
+    let raw = std.sys.Fs.read(path) catch { e => fail trouble("Could not read $path: ${why(e)}.") }
+    // S4TS 1 wrote it in the system's own encoding.
+    parse_legacy(std.text.from_utf8_slice(raw) ?? std.text.from_windows_1252(raw))
+}
+
+fn parse_legacy(text: str) -> Legacy {
+    let found: std.Map<str, str> = std.Map.new()
+    for line in (text.strip_prefix("\u{feff}") ?? text.clone()).replace("\r", "\n").split("\n") {
+        let at = line.find("=") ?? continue
+        let _ = found.insert(line[0..at].trim(), line[at + 1..line.len()].trim())
+    }
+    let sixtydb = std.text.lower(found.get_cloned_str("Provider") ?? "") == "sixtydb"
+    let result = Legacy {}
+    // Anything else means ElevenLabs, as it did then.
+    if found.contains_str("Provider") { result.provider = .Some(if sixtydb { "sixtydb" } else { "elevenlabs" }) }
+    result.sixtydb_voice = filled(found, "SixtyDB_Voice_ID")
+    // With 60dB, the name was a 60dB voice's ID instead.
+    if !sixtydb { result.voice = filled(found, "Voice") }
+    result.speak = match std.text.lower(found.get_cloned_str("T_Mode") ?? "") {
+        "1" | "true" => .Some(false)
+        "0" | "false" => .Some(true)
+        _ => .None
+    }
+    result.elevenlabs_key = key_in(found, "API_KEY")
+    result.sixtydb_key = key_in(found, "SixtyDB_API_KEY")
+    result
+}
+
+priv fn filled(found: std.Map<str, str>, name: str) -> Option<str> {
+    let value = found.get_cloned_str(name)?
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+priv fn key_in(found: std.Map<str, str>, name: str) -> str {
+    let value = found.get_cloned_str(name) ?? ""
+    if std.text.lower(value).starts_with("replace this with your") { "" } else { value }
+}

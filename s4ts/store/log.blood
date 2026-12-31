@@ -1,0 +1,93 @@
+namespace s4ts.store
+
+/// The most that is read, which is twice what S4TS writes.
+const MOST_LOG: u64 = 1048000
+const NOT_SAVED: str = "History can't be saved on this computer. Check the free space, and the permissions of S4TS's folder."
+
+/// The history on the disk, if there is to be one.
+pub struct Log {
+    pub path: str
+    /// How many days to keep a line. Zero means that nothing is written.
+    pub days: u64 = 0
+    /// There is a file that must not be replaced, as nobody has read it.
+    priv closed: bool = false
+}
+
+pub fn Log.new(root: str, days: u64) -> Log { Log { path: within(root, "history.json"), days } }
+
+/// Whether there is a file that nobody has read.
+pub fn Log.is_closed(l: Log) -> bool { l.closed }
+
+priv fn Log.exists(l: Log) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(l.path) ?? true }
+
+/// The lines in the file. Their numbers are from another session, so they get new ones.
+priv fn Log.saved(l: Log) -> Vec<s4ts.core.Entry> needs { std.sys.Fs } fails { s4ts.core.Trouble } {
+    let bad = "Saved history is unreadable. Clear it from History to resume saving."
+    try {
+        if std.sys.Fs.stat(l.path)?.len > MOST_LOG { fail trouble(bad) }
+        let history = std.json.decode<s4ts.core.History>(std.sys.Fs.read_text(l.path)?)?
+        for e in mut history.entries { e.id = 0 }
+        history.entries
+    } catch { _ => fail trouble(bad) }
+}
+
+/// Add the saved lines to those of this session.
+pub fn Log.load(mut l: Log, mut history: s4ts.core.History, now: u64) needs { std.sys.Fs } fails { s4ts.core.Trouble } {
+    if !l.exists() { return }
+    l.closed = true
+    if l.days == 0 {
+        fail trouble("There is saved history on this computer. Choose how long to keep it in Settings to open it, or clear it from History.")
+    }
+    history.entries.append_cloned(l.saved()?)
+    history.number()
+    history.prune(now, l.days)
+    l.closed = false
+}
+
+/// Write what there is now, if it is to be kept.
+pub fn Log.save(l: Log, history: s4ts.core.History) needs { std.sys.Fs } fails { s4ts.core.Trouble } {
+    if l.days == 0 || l.closed { return }
+    try {
+        if history.entries.is_empty() {
+            if std.sys.Fs.exists(l.path)? { std.sys.Fs.remove(l.path)? }
+        } else {
+            std.sys.Fs.make_dir_all(above(l.path))?
+            std.sys.Fs.write(l.path, std.bytes.of_str(std.json.encode(history)))?
+        }
+    } catch { _ => fail trouble(NOT_SAVED) }
+}
+
+/// Remove the file, and write again from now on.
+pub fn Log.clear(mut l: Log) needs { std.sys.Fs } fails { s4ts.core.Trouble } {
+    try { if std.sys.Fs.exists(l.path)? { std.sys.Fs.remove(l.path)? } } catch {
+        _ => fail trouble("Could not remove the saved history file. Check folder permissions.")
+    }
+    l.closed = false
+}
+
+/// How many lines would go if history was kept for so many days, or nothing if nobody can tell.
+pub fn Log.expiring(l: Log, history: s4ts.core.History, days: u64, now: u64) -> Option<u64> needs { std.sys.Fs } {
+    let all = history.clone()
+    if l.closed || (l.days == 0 && l.exists()) {
+        // What can't be read is kept, unless nothing is.
+        all.entries.append_cloned(l.saved() catch { _ => return if days == 0 { .None } else { .Some(0) } })
+    }
+    let before = all.entries.len()
+    if days == 0 { return .Some(before) }
+    all.prune(now, days)
+    .Some(before - all.entries.len())
+}
+
+/// Keep history for another number of days. Zero removes what was saved.
+pub fn Log.keep(mut l: Log, mut history: s4ts.core.History, days: u64, now: u64) needs { std.sys.Fs } fails { s4ts.core.Trouble } {
+    let before = l.days
+    l.days = days
+    if days == 0 {
+        l.closed = true  // If the file can't be removed, it isn't written to either.
+        l.clear()?
+    } else {
+        if before == 0 { l.load(mut history, now)? }
+        history.prune(now, days)
+        l.save(history)?
+    }
+}

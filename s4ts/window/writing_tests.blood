@@ -1,0 +1,153 @@
+namespace s4ts.window
+
+/// Every letter is ten points wide.
+layer Even: Ruler { fn width(host: u64, text: str, size: f32, face: u8) -> f32 { std.text.char_count(text).to_f32() * 10.0 } }
+
+priv fn typed(w: Writing) -> str { "${w.text[0..w.caret]}|${w.text[w.caret..w.text.len()]}" }
+
+priv fn lines(w: Writing) -> str {
+    let all: Vec<str> = []
+    for r in w.rows { all.push(w.line(r)) }
+    std.text.join(all, "/")
+}
+
+priv fn press(mut w: Writing, key: ui.KeyIn, mods: ui.Mods) -> Then needs { Ruler } {
+    let then = w.press(0, key, mods)
+    w.lay(0, w.room)
+    then
+}
+
+test "typing, moving and undoing" {
+    provide { Even } {
+        let w = Writing.new(14.0, 1, false)
+        for c in ["o", "n", "e"] { w.add(c) }
+        w.lay(0, 200.0)
+        assert w.press(0, .Space, .{}) is .Nothing
+        w.add("two")
+        w.lay(0, 200.0)
+        assert typed(w) == "one two|"
+        let _ = press(mut w, .Left, .{ opt: true })
+        assert typed(w) == "one |two"
+        let _ = press(mut w, .Right, .{ shift: true })
+        assert w.copied() == "t"
+        w.add("T")
+        assert typed(w) == "one T|wo"
+        let undo = ui.Mods { cmd: true }
+        let _ = press(mut w, .Char { ch: 'z' }, undo)
+        assert typed(w) == "one t|wo"
+        let _ = press(mut w, .Char { ch: 'z' }, undo)
+        let _ = press(mut w, .Char { ch: 'z' }, undo)
+        assert w.text == "one"
+        let _ = press(mut w, .Char { ch: 'z' }, undo)
+        assert w.text.is_empty()
+        for _ in 0..4 { let _ = press(mut w, .Char { ch: 'z' }, .{ cmd: true, shift: true }) }
+        assert w.text == "one Two"
+        assert press(mut w, .Enter, .{}) is .Enter
+        assert press(mut w, .Char { ch: 'v' }, undo) is .Paste
+        w.replace("another")
+        assert typed(w) == "another|"
+        let _ = press(mut w, .Char { ch: 'z' }, undo)
+        assert w.text == "one Two"
+    }
+}
+
+test "one line stays one line, and several keep theirs" {
+    provide { Even } {
+        let one = Writing.new(14.0, 1, false)
+        one.add("a key\r\n")
+        assert one.text == "a key"
+        one.add("\nand\tmore\n\n")
+        assert one.text == "a key and more"
+        let many = Writing.new(14.0, 5, false)
+        many.add("a\r\nb\rc")
+        assert many.text == "a\nb\nc"
+        many.lay(0, 100.0)
+        assert press(mut many, .Enter, .{}) is .Enter
+        assert press(mut many, .Enter, .{ shift: true }) is .Nothing
+        assert many.text == "a\nb\nc\n" && many.rows.len() == 4
+    }
+}
+
+test "long text breaks after words, and a long word anywhere" {
+    provide { Even } {
+        let w = Writing.new(14.0, 3, false)
+        w.set("the quick brown fox")
+        w.lay(0, 100.0)
+        assert lines(w) == "the quick /brown fox"
+        w.set("a donaudampfschiff on it")
+        w.lay(0, 100.0)
+        assert lines(w) == "a /donaudampf/schiff on /it"
+        assert w.top == 1 && w.height() == 3
+        w.set("ein Ärgernis übermäßig")
+        w.lay(0, 90.0)
+        assert lines(w) == "ein /Ärgernis /übermäßig"
+    }
+}
+
+test "up and down keep the place in the line" {
+    provide { Even } {
+        let w = Writing.new(14.0, 5, false)
+        w.set("first line\nab\nthe third")
+        w.lay(0, 300.0)
+        let _ = press(mut w, .Up, .{})
+        assert typed(w) == "first line\nab|\nthe third"
+        let _ = press(mut w, .Up, .{})
+        assert typed(w) == "first lin|e\nab\nthe third"
+        let _ = press(mut w, .Up, .{})
+        assert w.caret == 0
+        let _ = press(mut w, .Down, .{ shift: true })
+        assert w.copied() == "first line\nab"
+        assert w.marks.len() == 2 && w.marks[0].to == 104.0
+        let _ = press(mut w, .End, .{})
+        assert typed(w) == "first line\nab|\nthe third"
+    }
+}
+
+test "a click finds the letter below it" {
+    provide { Even } {
+        let w = Writing.new(14.0, 5, false)
+        w.set("some words here")
+        w.lay(0, 100.0)
+        w.point(0, 13.0, 4.0, 1, false)
+        assert w.caret == 1
+        w.point(0, 38.0, w.pitch() + 2.0, 1, true)
+        w.lay(0, 100.0)
+        assert w.copied() == "ome words here" && w.marks.len() == 2
+        w.point(0, 62.0, 2.0, 2, false)
+        assert w.copied() == "words"
+        w.point(0, 62.0, 2.0, 3, false)
+        assert w.copied() == "some words here"
+        w.point(0, 900.0, 900.0, 1, false)
+        assert w.caret == w.text.len()
+    }
+}
+
+test "a secret shows dots and can't be copied" {
+    provide { Even } {
+        let w = Writing.new(14.0, 1, true)
+        w.add("sk_ä")
+        w.lay(0, 30.0)
+        assert w.shown() == "••••" && w.x == 40.0 && w.left == 12.0
+        w.select_all()
+        assert w.copied().is_empty()
+        w.cut()
+        assert w.text == "sk_ä"
+        w.point(0, 0.0, 2.0, 2, false)
+        assert w.selected() && w.anchor == 0
+    }
+}
+
+test "text that is being composed shows, and is no text yet" {
+    provide { Even } {
+        let w = Writing.new(14.0, 1, false)
+        w.set("ab")
+        w.lay(0, 200.0)
+        let _ = press(mut w, .Left, .{})
+        w.compose("´")
+        w.lay(0, 200.0)
+        assert w.shown() == "a´b" && w.text == "ab" && w.x == 20.0
+        w.add("é")
+        w.lay(0, 200.0)
+        assert typed(w) == "aé|b" && w.composing.is_empty()
+    }
+}

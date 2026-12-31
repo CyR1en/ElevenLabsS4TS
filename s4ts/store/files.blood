@@ -1,0 +1,114 @@
+/// S4TS's own files, and the API keys.
+namespace s4ts.store
+
+/// Where S4TS keeps its files, each system in its own place.
+pub fn folder() -> str needs { std.sys.Env } fails { s4ts.core.Trouble } {
+    let base = match std.os.target() {
+        .Windows => std.sys.Env.var("LOCALAPPDATA") ?? ""
+        .MacOs => within(std.sys.Env.var("HOME") ?? "", "Library/Preferences")
+        _ => {
+            let own = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+            if is_whole_path(own) { own } else { within(std.sys.Env.var("HOME") ?? "", ".config") }
+        }
+    }
+    if !is_whole_path(base) { fail trouble("Could not find a folder for S4TS settings.") }
+    within(base, "S4TS")
+}
+
+/// A path inside of a folder. Without the folder, there is no path.
+pub fn within(folder: str, name: str) -> str {
+    if folder.is_empty() { "" } else { std.path.join_in(std.path.host_flavor(), folder, name) }
+}
+
+/// The folder that something is in, or nothing.
+pub fn above(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+
+/// Whether a path starts at the top, and not in the folder that happens to be the current one.
+pub fn is_whole_path(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }
+
+/// The last part of a path.
+pub fn name_of(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone() }
+
+fn trouble(message: str) -> s4ts.core.Trouble { s4ts.core.Trouble { message: message.clone() } }
+
+/// Why a file or a program couldn't be used, in a few words.
+pub fn why(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "it does not exist"
+        .Denied | .NotPermitted => "S4TS is not allowed to use it"
+        .Exists => "it already exists"
+        .NotDir => "a part of its path is not a folder"
+        .IsDir => "it is a folder"
+        .TimedOut => "it took too long"
+        .Other { code } if code == 28 || code == 112 => "the disk is full"
+        .Other { code } => "the system refused, with error $code"
+        _ => "the system refused"
+    }
+}
+
+pub struct Loaded {
+    pub settings: s4ts.core.Settings = s4ts.core.Settings {}
+    /// Why the saved settings are not in use. Blank if they are.
+    pub problem: str = ""
+}
+
+/// Read a file with settings. One that isn't there has the factory settings.
+pub fn read_settings(path: str) -> s4ts.core.Settings needs { std.sys.Fs } fails { s4ts.core.Trouble } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return s4ts.core.Settings {}
+        std.sys.IoError { kind, path } => fail trouble("Could not read settings from $path: ${why(.{ kind, path })}.")
+        std.Malformed { .. } => ""
+    }
+    // Editors on Windows like to add a mark at the start.
+    let settings = std.json.decode<s4ts.core.Settings>(text.strip_prefix("\u{feff}") ?? text) catch {
+        _ => fail trouble("The settings file $path is damaged. Saving new settings keeps a backup.")
+    }
+    settings.validate()?
+    settings
+}
+
+/// Read what was saved. If it can't be used, S4TS starts with text only, and nothing is lost.
+pub fn load_settings(root: str) -> Loaded needs { std.sys.Fs } {
+    try { Loaded { settings: read_settings(within(root, "settings.json"))? } } catch {
+        s4ts.core.Trouble { message } => .{
+            settings: .{ speak: false }
+            problem: "$message S4TS is using text only for now. Your old settings are kept."
+        }
+    }
+}
+
+/// Replace the settings. If those on the disk can't be used, they stay beside the new ones.
+pub fn save_settings(root: str, settings: s4ts.core.Settings) needs { std.sys.Fs } fails { s4ts.core.Trouble } {
+    let path = within(root, "settings.json")
+    let backup = ""
+    try {
+        std.sys.Fs.make_dir_all(root)?
+        if (try read_settings(path)).is_err() {
+            let old = std.sys.Fs.read(path)?
+            let n: u64 = 1
+            while std.sys.Fs.exists(within(root, "settings.corrupt-$n.json"))? { n += 1 }
+            let name = within(root, "settings.corrupt-$n.json")
+            std.sys.Fs.write(name, old)?
+            backup = name
+        }
+        std.sys.Fs.write(path, std.bytes.of_str("${std.json.encode_pretty(settings)}\n"))?
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            if !backup.is_empty() { std.sys.Fs.remove(backup) ?? () }
+            fail trouble("Could not save settings to $path: ${why(.{ kind, path: at })}.")
+        }
+    }
+}
+
+/// A few words that S4TS keeps for itself, such as the voice that it picked.
+pub fn read_note(root: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text(within(root, name))).ok()
+}
+
+/// Nothing depends on these, so a failure stays quiet.
+pub fn write_note(root: str, name: str, text: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(root) ?? return
+    std.sys.Fs.write_atomic(within(root, name), std.bytes.of_str(text)) ?? ()
+}
+
+pub fn drop_note(root: str, name: str) needs { std.sys.Fs } { std.sys.Fs.remove(within(root, name)) ?? () }

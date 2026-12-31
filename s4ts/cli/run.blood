@@ -1,0 +1,139 @@
+namespace s4ts.cli
+
+/// What came of an order. Its names are those of the JSON.
+@derive(std.Json)
+pub struct Report {
+    pub original: str = ""
+    pub spoken: str = ""
+    pub final: str = ""
+    pub output: Option<str> = .None
+    pub error: Option<str> = .None
+}
+
+priv fn trouble(message: str) -> s4ts.core.Trouble { s4ts.core.Trouble { message: message.clone() } }
+
+/// The saved settings with the choices of this order. Nothing is saved.
+priv fn settings_for(order: Order, root: str) -> s4ts.core.Settings needs { std.sys.Fs } fails { s4ts.core.Trouble } {
+    let settings = s4ts.core.Settings {}
+    if order.settings.is_empty() { settings = s4ts.store.read_settings(s4ts.store.within(root, "settings.json"))? } else {
+        if !(std.sys.Fs.exists(order.settings) ?? false) { fail trouble("There is no settings file ${order.settings}.") }
+        settings = s4ts.store.read_settings(order.settings) catch { s4ts.core.Trouble { message } => fail trouble(if message.contains("is damaged") { "${order.settings} is not a valid settings file." } else { message }) }
+    }
+    settings.speak = !(order.does is .Transcribe)
+    settings.delivery = "none"
+    if !order.recognizer.is_empty() { settings.recognizer = order.recognizer.clone() }
+    if !order.voice_id.is_empty() {
+        if settings.provider == "sixtydb" { settings.sixtydb_voice_id = order.voice_id.clone() } else {
+            settings.voice_id = order.voice_id.clone()
+            settings.voice_name = ""
+        }
+    }
+    settings.validate()?
+    settings
+}
+
+/// Write a file that isn't there yet.
+priv fn save(path: str, audio: Vec<u8>) needs { std.sys.Fs } fails { s4ts.core.Trouble } {
+    let file: std.os.Fd = std.sys.Fs.open(path, .CreateNew) catch {
+        std.sys.IoError { kind: .Exists, .. } => fail trouble("$path already exists. Choose another --output.")
+        e => fail trouble("Could not write $path: ${s4ts.store.why(e)}.")
+    }
+    let written = try std.sys.Fs.write_all(file, audio)
+    std.sys.Fs.close_quiet(move file)
+    if written is .Err(e) {
+        let reason = s4ts.store.why(e)
+        std.sys.Fs.remove(path) ?? ()
+        fail trouble("Could not write $path: $reason.")
+    }
+}
+
+/// Refuse an output that can't be written, before anything is billed.
+priv fn check_output(path: str, provider: str) needs { std.sys.Fs } fails { s4ts.core.Trouble } {
+    let kind = if provider == "sixtydb" { ".wav" } else { ".mp3" }
+    if !path.lower().ends_with(kind) { fail trouble("This voice provider returns ${kind[1..4].upper()} audio. End --output with $kind.") }
+    let folder = s4ts.store.above(path)
+    if !folder.is_empty() && !(std.sys.Fs.exists(folder) ?? false) { fail trouble("The folder $folder does not exist.") }
+    save(path, [])?
+    std.sys.Fs.remove(path) ?? ()
+}
+
+/// Do it. The session picks each step, as it does for the window. "Playing" saves the sound.
+pub fn carry_out(order: Order, places: s4ts.work.Places, around: s4ts.ears.Surroundings) -> Report needs { s4ts.system.Native, s4ts.system.Web, s4ts.system.Keys, s4ts.system.Whisper, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { s4ts.core.Trouble } {
+    let settings = settings_for(order, places.root)?
+    let recording: Vec<u8> = []
+    let typed = order.does is .Speak
+    if !(order.does is .Transcribe) { check_output(order.output, settings.provider)? }
+    if !typed { recording = s4ts.work.read_recording(order.what)? }
+
+    // Only the keys that this order needs.
+    let keys = s4ts.work.KeyRing {}
+    if settings.speak && settings.provider == "elevenlabs" || !typed && settings.recognizer == "elevenlabs" { keys.elevenlabs = key(.ElevenLabs) }
+    if settings.speak && settings.provider == "sixtydb" { keys.sixtydb = key(.SixtyDb) }
+    let access = s4ts.core.Access {
+        elevenlabs: !keys.elevenlabs.is_empty()
+        sixtydb: !keys.sixtydb.is_empty()
+        hex: !typed && settings.recognizer == "hex" && !around.hex().is_empty()
+    }
+
+    let session = s4ts.core.Session.new(settings, .{})
+    let sound: Vec<u8> = []
+    let report = Report {}
+    let event: s4ts.core.Event = if typed { .Speak { text: order.what.clone() } } else { .File }
+    let command = session.send(event, access, 0)
+    loop {
+        let job = command.job
+        let next = try {
+            match command.action {
+                .Transcribe => {
+                    if settings.recognizer == "whisper" { fetch(settings.whisper_model, places)? }
+                    let turn: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+                    let text = try s4ts.work.recognize(recording, settings, keys, s4ts.system.NEVER, places, around, turn)
+                    let _ = std.sync.Mutex.into_inner(move turn)
+                    s4ts.core.Event.Transcribed { job, text: text? }
+                }
+                .Synthesize => {
+                    sound = s4ts.work.synthesize(command.text, settings, keys, s4ts.system.NEVER)?
+                    s4ts.core.Event.Synthesized { job }
+                }
+                .Play => {
+                    save(order.output, sound)?
+                    report.output = .Some(order.output.clone())
+                    s4ts.core.Event.Played { job }
+                }
+                _ => break
+            }
+        } catch { s4ts.core.Trouble { message } => s4ts.core.Event.Failed { job, reason: message.clone() } }
+        command = session.send(next, access, 0)
+    }
+    report.original = command.original.clone()
+    report.spoken = command.spoken.clone()
+    if command.action is .Done { report.final = command.text.clone() } else { report.error = .Some(command.message.clone()) }
+    report
+}
+
+priv fn key(service: s4ts.store.Service) -> str needs { s4ts.system.Keys, std.sys.Env } { s4ts.store.read_key(service, s4ts.store.environment_key(service)).value }
+
+/// Bring the Whisper model here if it isn't yet.
+priv fn fetch(name: str, places: s4ts.work.Places) needs { s4ts.system.Web, std.sys.Fs, std.sys.Stdio } fails { s4ts.core.Trouble } {
+    let model = s4ts.ears.model(name)
+    if model.is_here(places.models) { return }
+    std.sys.Stdio.eprintln("Downloading the Whisper $name model (${model.size / 1000000} MB).")
+    model.fetch(places.models, s4ts.system.NEVER)?
+}
+
+/// The whole command. Returns the code to exit with.
+pub fn run(args: Vec<str>, places: s4ts.work.Places, around: s4ts.ears.Surroundings) -> u8 needs { s4ts.system.Native, s4ts.system.Web, s4ts.system.Keys, s4ts.system.Whisper, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let order = read_order(args) catch { Misuse { message } => {
+        std.sys.Stdio.eprintln("$message\n\n$HELP")
+        return 2
+    } }
+    let report = carry_out(order, places, around) catch { s4ts.core.Trouble { message } => Report { error: .Some(message.clone()) } }
+    let printed = if order.json { "${std.json.encode(report)}\n" } else if report.error is .None { "${report.final}\n" } else { "" }
+    std.sys.Stdio.write_out(std.bytes.of_str(printed)) ?? ()
+    if report.error is .Some(why) {
+        std.sys.Stdio.eprintln("Error: $why")
+        if !order.json && !report.original.is_empty() { std.sys.Stdio.eprintln("Original text: ${report.original}") }
+        return 1
+    }
+    0
+}

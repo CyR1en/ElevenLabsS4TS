@@ -1,0 +1,75 @@
+/// Checks that a package is whole: the type, the decoder, Whisper, the drawing and a line from start
+/// to end. It reads nothing of the user's, plays nothing and asks no server.
+namespace s4ts.window
+
+/// Returns what is wrong, or a blank text. With a sample, Whisper has to understand it, for which one
+/// of its small models must be on this computer.
+pub fn self_test(places: s4ts.work.Places, sample: str) -> str needs { ui.WindowHost, s4ts.system.Native, s4ts.system.Whisper, std.sys.Clock, std.sys.Fs } {
+    for face in ["MonaSans-Regular", "MonaSans-Medium", "MonaSans-SemiBold", "MonaSansDisplaySemiExpanded-Medium"] {
+        if !(std.sys.Fs.exists("${places.fonts}/$face.ttf") ?? false) { return "The font $face is missing from ${places.fonts}." }
+    }
+    // Whisper loads its own library first, and says so if there is none.
+    let opened = try s4ts.system.Whisper.open(places.library, "${places.models}/none", false)
+    if !(opened is .Err(.NoModel)) { return "Whisper did not start from ${places.library}." }
+    if !sample.is_empty() {
+        let audio = std.sys.Fs.read(sample) ?? []
+        let small = s4ts.ears.model("tiny")
+        if !small.is_here(places.models) { small = s4ts.ears.model("base") }
+        let text = try {
+            small.open(places.models, places.library, "cpu")?
+            s4ts.ears.listen(audio, "", [], s4ts.system.NEVER)?
+        } catch { s4ts.core.Trouble { message } => return "Whisper could not transcribe $sample: $message" }
+        if text.is_empty() { return "Whisper did not hear speech in $sample." }
+    }
+    provide { Pretend } { try_window(places) }
+}
+
+priv fn try_window(places: s4ts.work.Places) -> str needs { ui.WindowHost, Reach } {
+    let shop = s4ts.work.Shop { places: .{ root: "/new", models: "/models", library: "/library" }, around: .{ folders: [], variables: [], temporary: "/tmp" } }
+    let a = App.new(shop, .{}, .{})
+    a.start("")
+    a.hear(.Keys { elevenlabs: .{}, sixtydb: .{} })
+    if !(a.page is .Voices) || a.talk_key().text != "Connect ElevenLabs" || !a.settings().speak { return "A new profile should ask for a key." }
+    let s = Stage.new(move a)
+    if !drawn(mut s, places.fonts) { return "The window was not drawn." }
+
+    // A recording, up to its line in history.
+    s.app.hear(.Keys { elevenlabs: .{ value: "made up", kept: .System }, sixtydb: .{} })
+    s.app.control.session.settings.recognizer = "elevenlabs"
+    s.app.opened("/recording.wav")
+    let job = s.app.control.session.job
+    let audio: Vec<u8> = [1]
+    s.app.hear(.Heard { job, audio: audio.clone(), problem: "" })
+    s.app.hear(.Recognized { job, text: "Hello.", problem: "" })
+    s.app.hear(.Synthesized { job, audio: audio.clone(), problem: "" })
+    s.app.hear(.Played { job, problem: "" })
+    let entries = s.app.control.session.history.entries
+    if s.app.busy() || entries.len() != 1 || entries[0].text != "Hello." || entries[0].incomplete { return "A line did not get from the recording to the history." }
+    ""
+}
+
+/// Draw a few frames without a window, and look for the field that a new profile needs.
+priv fn drawn(mut s: Stage, folder: str) -> bool needs { ui.WindowHost, Reach } {
+    let r = ui.app.Runner.open_headless<Win, Msg>()
+    defer r.close()
+    fonts(mut r, folder)
+    let turns: u64 = 0
+    while r.next(mut s
+        { s, mut sh => declare(s, mut sh) }
+        { id, s, mut v => if id is .Main { draw_window(s.app, s.art, mut v) } else { draw_over(s.app, s.art, mut v) } }
+        { mut s, move msg, _ => s.inbox.push(move msg) }) {
+        s.after(mut r)
+        r.invalidate_all()
+        r.wake_now()
+        turns += 1
+        if turns == 8 { break }
+    }
+    let found = false
+    let at = r.find_slot(.Main) ?? return false
+    let leased = r.take_slot(at)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(at, move lw)
+        if lw.session.scene.rect_of(s.app.field_id(.Connect)) is .Some(area) { found = area.w > 200.0 && area.h > 20.0 }
+    }
+    found
+}

@@ -1,0 +1,23 @@
+namespace s4ts.trial
+
+/// A key store that a test can lock.
+pub service Locker {
+    fn lock(on: bool)
+    fn held() -> Vec<str>
+}
+
+pub struct Safe { pub locked: bool = false, pub held: std.Map<str, str> = std.Map.new() }
+
+pub layer Vault: s4ts.system.Keys, Locker {
+    let safe: std.sync.Mutex<Safe> = std.sync.Mutex.new(Safe {})
+    fn read(name: str) -> str { safe.with { mut s => if s.locked { "" } else { s.held.get_cloned_str(name) ?? "" } } }
+    fn write(name: str, value: str) -> bool {
+        safe.with { mut s =>
+            if s.locked { return false }
+            if value.is_empty() { let _ = s.held.remove(name) ?? "" } else { let _ = s.held.insert(name.clone(), value.clone()) }
+            true
+        }
+    }
+    fn lock(on: bool) { safe.with { mut s => s.locked = on } }
+    fn held() -> Vec<str> { safe.with { mut s => s.held.values() } }
+}

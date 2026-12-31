@@ -1,0 +1,580 @@
+namespace s4ts.window
+
+/// How long to wait for the next letter before a setting is saved, in milliseconds.
+const TYPING: u64 = 450
+
+@derive(Copy, Eq)
+pub enum Download { Here, Missing, Coming, Failed }
+
+/// Where a model is, and what to say about it.
+pub struct Model { pub state: Download = .Here, pub text: str = "" }
+
+/// The settings while someone changes them.
+pub struct Prefs {
+    /// What the page shows.
+    pub edits: s4ts.core.Settings
+    /// Why some of it isn't saved, and what of that is said. Nobody is interrupted while typing.
+    pub refused: Refused = Refused {}
+    pub told: Refused = Refused {}
+    /// Why nothing could be saved, and what the last action did.
+    pub failure: str = ""
+    pub notice: str = ""
+    pub notice_warns: bool = false
+    /// What was saved when the edits were made.
+    before: s4ts.core.Settings
+    /// Lines of "Always change" that are no rules.
+    odd: Vec<str> = []
+
+    /// The devices to hear with. None if nobody has looked yet.
+    pub outputs: Option<Vec<s4ts.sound.Device>> = .None
+    pub inputs: Vec<s4ts.sound.Device> = []
+    looking: u64 = 0
+    /// Look again after that, as it may have missed what just changed.
+    anew: bool = false
+    /// The menu for devices waits for them.
+    menu: bool = false
+    menu_from: ui.Id = ui.Id.none()
+    ticket: u64 = 0
+    pub making_cable: bool = false
+
+    /// Models that are being opened, and what went wrong with others.
+    warming: Vec<str> = []
+    cold: Vec<(str, str)> = []
+    /// Which models are on this computer.
+    here: Vec<str> = []
+    /// The chosen model as of this moment.
+    pub model: Model = Model {}
+    pub binding: bool = false
+    pub bar: Bar = Bar {}
+}
+
+fn Prefs.new(settings: s4ts.core.Settings) -> Prefs { Prefs { edits: settings.clone(), before: settings.clone() } }
+
+/// Match what is saved now, however it was changed, but keep edits that aren't.
+fn App.sync_prefs(mut a: App) needs { Reach } {
+    let now = a.settings()
+    let shown = a.prefs.edits.clone()
+    a.prefs.edits = merged(a.prefs.edits, a.prefs.before, now)
+    a.prefs.before = now.clone()
+    let e = a.prefs.edits.clone()
+    if e.hex_model != shown.hex_model { a.fields.hex_model.set(e.hex_model) }
+    if e.language != shown.language { a.fields.language.set(e.language) }
+    if e.vocabulary != shown.vocabulary { a.fields.vocabulary.set(std.text.join(e.vocabulary, "\n")) }
+    if e.replacements != shown.replacements { a.fields.rules.set(write_rules(e.replacements)) }
+    a.sync_key(.ElevenLabs)
+    a.sync_key(.SixtyDb)
+}
+
+/// All fields at the start.
+fn App.fill_fields(mut a: App) {
+    let c = a.settings()
+    a.fields.hex_model.set(c.hex_model)
+    a.fields.language.set(c.language)
+    a.fields.vocabulary.set(std.text.join(c.vocabulary, "\n"))
+    a.fields.rules.set(write_rules(c.replacements))
+    a.fields.sixty.set(c.sixtydb_voice_id)
+}
+
+/// The key that a field for one last showed. Another text in it is an edit.
+priv fn App.sync_key(mut a: App, service: s4ts.store.Service) {
+    let key = if a.kept(service) is .Environment { "" } else { a.key(service) }
+    let field = if service is .ElevenLabs { Field.ElevenKey } else { Field.SixtyKey }
+    if a.focus != .Some(field) && a.typing_in != .Some(field) && a.writing(field).trimmed() != key {
+        if service is .ElevenLabs { a.fields.eleven_key.set(key) } else { a.fields.sixty_key.set(key) }
+    }
+}
+
+fn App.fix_edits(mut a: App) {
+    a.prefs.edits.hex_model = a.fields.hex_model.trimmed()
+    a.prefs.edits.language = std.text.lower(a.fields.language.trimmed())
+    a.prefs.edits.vocabulary = read_terms(a.fields.vocabulary.text)
+    let (rules, odd) = read_rules(a.fields.rules.text)
+    a.prefs.edits.replacements = rules
+    a.prefs.odd = odd
+}
+
+/// Someone typed in Settings.
+fn App.typed_setting(mut a: App) needs { Reach } {
+    a.fix_edits()
+    a.timers.typed = soon(TYPING)
+}
+
+/// Save every change that can be used, and explain the others beside their fields.
+fn App.apply(mut a: App, typing: bool) needs { Reach } {
+    if a.busy() || a.quitting { return }
+    a.timers.typed = 0
+    a.prefs.failure = ""
+    a.prefs.refused = Refused {}
+    let now = a.settings()
+    if a.prefs.edits != now || !a.prefs.odd.is_empty() {
+        let (good, refused) = sorted(now, a.prefs.edits, a.prefs.odd)
+        a.prefs.refused = refused
+        if good != now { a.prefs.failure = a.commit(good, .ElevenLabs, .None, false) }
+    }
+    if !typing || a.prefs.refused == (Refused {}) { a.prefs.told = a.prefs.refused.clone() } else {
+        // What is fine again is said at once.
+        let r = a.prefs.refused.clone()
+        let t = a.prefs.told.clone()
+        a.prefs.told = Refused {
+            shortcut: if r.shortcut.is_empty() { "" } else { t.shortcut }
+            hex_model: if r.hex_model.is_empty() { "" } else { t.hex_model }
+            language: if r.language.is_empty() { "" } else { t.language }
+            vocabulary: if r.vocabulary.is_empty() { "" } else { t.vocabulary }
+            replacements: if r.replacements.is_empty() { "" } else { t.replacements }
+        }
+    }
+}
+
+/// The names of the refused fields that the current choices show, and where they are.
+priv fn App.places(a: App, r: Refused, elsewhere: bool) -> Vec<str> {
+    let e = a.prefs.edits.clone()
+    let out: Vec<str> = []
+    if !r.shortcut.is_empty() && !(elsewhere && a.section is .Shortcut) { out.push("Talk shortcut (Shortcut)") }
+    if elsewhere && a.section is .Recognition { return out }
+    if !r.hex_model.is_empty() && e.recognizer == "hex" { out.push("Hex model ID (Recognition)") }
+    if !r.language.is_empty() { out.push("Language code (Recognition)") }
+    if !r.vocabulary.is_empty() && e.recognizer != "hex" { out.push("Words to listen for (Recognition)") }
+    if !r.replacements.is_empty() { out.push("Always change (Recognition)") }
+    out
+}
+
+/// What to say above the sections, and whether it is about something wrong.
+pub fn App.prefs_status(a: App) -> (str, bool) {
+    if !a.prefs.failure.is_empty() { return (a.prefs.failure.clone(), true) }
+    let places = a.places(a.prefs.told, true)
+    if !places.is_empty() { return ("Not saved yet: ${listed(places)}.", true) }
+    (a.prefs.notice.clone(), a.prefs.notice_warns)
+}
+
+/// Say what an action did, until the next one.
+fn App.note(mut a: App, text: str, warns: bool) {
+    a.prefs.notice = text.clone()
+    a.prefs.notice_warns = warns
+}
+
+fn App.open_section(mut a: App, section: Section) needs { Reach } {
+    a.from_section = a.section
+    a.section = section
+    a.note("", false)
+    a.apply(false)
+    a.look_again()
+}
+
+fn App.open_settings(mut a: App, section: Section) needs { Reach } {
+    a.show(.Settings)
+    a.open_section(section)
+}
+
+/// Save everything as it is now, since nobody will go on typing.
+fn App.leave_settings(mut a: App) needs { Reach } {
+    a.key_left(.ElevenLabs)
+    a.key_left(.SixtyDb)
+    a.apply(false)
+}
+
+/// Settings is closed. Say what of it isn't saved.
+fn App.close_settings(mut a: App) needs { Reach } {
+    a.leave_settings()
+    a.note("", false)
+    a.timers.look = 0
+    if !a.prefs.failure.is_empty() { return a.tell(a.prefs.failure.clone(), true) }
+    let places = a.places(a.prefs.refused, false)
+    if !places.is_empty() { a.tell("Not everything in Settings is saved. Check ${listed(places)}.", true) }
+}
+
+// Saving
+
+/// Save settings, and say what went wrong.
+fn App.save(mut a: App, wanted: s4ts.core.Settings) needs { Reach } { a.save_all(wanted, .ElevenLabs, .None, false) }
+
+fn App.save_all(mut a: App, wanted: s4ts.core.Settings, service: s4ts.store.Service, key: Option<str>, quiet: bool) needs { Reach } {
+    if wanted == a.settings() && key is .None { return }
+    let problem = a.commit(wanted, service, key, quiet)
+    if !problem.is_empty() { a.tell(problem, true) }
+}
+
+/// Use settings and a key from now on, and keep them. Returns why the settings couldn't be saved,
+/// and then the old ones stay. The key is kept elsewhere, so it can change even while the disk is full.
+fn App.commit(mut a: App, wanted: s4ts.core.Settings, service: s4ts.store.Service, key: Option<str>, quiet: bool) -> str needs { Reach } {
+    let old = a.settings()
+    let failure = ""
+    if wanted != old {
+        failure = try {
+            wanted.validate()?
+            s4ts.store.save_settings(a.root(), wanted)?
+            ""
+        } catch { s4ts.core.Trouble { message } => message.clone() }
+        if failure.is_empty() { a.control.session.settings = wanted.clone() } else if key is .None {
+            a.refresh(quiet)
+            return failure
+        }
+    }
+    let problems: Vec<str> = []
+    if key is .Some(value) {
+        let stored = a.kept(service) is .System
+        let environment = if service is .ElevenLabs { a.environment.elevenlabs.clone() } else { a.environment.sixtydb.clone() }
+        let (now, done) = s4ts.store.write_key(service, value, environment)
+        a.set_key(service, now)
+        if !done && !value.is_empty() { problems.push("Your ${service.title()} key works until you quit. This computer's key store didn't accept it.") }
+        if !done && value.is_empty() && stored {
+            problems.push("S4TS stopped using your ${service.title()} key, but this computer's key store didn't delete it. It comes back the next time S4TS opens.")
+        }
+    }
+    a.refresh(quiet)
+    let new = a.settings()
+    if new.shortcut != old.shortcut && !a.prefs.binding { a.bind() }
+    if new.history_days != old.history_days {
+        let trouble = try { a.log.keep(mut a.control.session.history, new.history_days, a.now())?; "" } catch { s4ts.core.Trouble { message } => message.clone() }
+        if !trouble.is_empty() { problems.push(trouble) }
+        a.trim_sound()
+        a.relist()
+    }
+    if new.output_id != old.output_id { a.find_devices(true) }
+    if !failure.is_empty() { problems.insert(0, failure.clone()) ?? () }
+    if !problems.is_empty() { a.tell(std.text.join(problems, " "), true) }
+    ""
+}
+
+fn App.set_key(mut a: App, service: s4ts.store.Service, key: s4ts.store.Key) {
+    if service is .ElevenLabs {
+        a.control.keys.elevenlabs = key.value.clone()
+        a.eleven_kept = key.kept
+    } else {
+        a.control.keys.sixtydb = key.value.clone()
+        a.sixty_kept = key.kept
+    }
+}
+
+/// Bring everything up to date with the settings and keys.
+fn App.refresh(mut a: App, quiet: bool) needs { Reach } {
+    a.sync_prefs()
+    a.sync_voices()
+    let c = a.settings()
+    // A voice ID that is still being typed stays.
+    if a.focus != .Some(.Sixty) { a.fields.sixty.set(c.sixtydb_voice_id) }
+    if c.speak && service_of(c) is .ElevenLabs && !a.control.keys.elevenlabs.is_empty() && a.unchosen() { a.load_voices(false) }
+    a.find_hex()
+    a.refigure()
+    if !a.busy() && (!quiet || a.advising) { a.tell("", false) }
+}
+
+/// The plate and the overlay show the voice in use, unless another one is heard.
+fn App.refigure(mut a: App) {
+    if a.replaying { return }
+    let figure = a.figure()
+    a.small.show(figure)
+    if a.voices.playing.is_empty() { a.plate.show(figure) }
+}
+
+// Keys
+
+/// The cursor left a field for a key. Emptying it doesn't remove the key, as that has its own button.
+fn App.key_left(mut a: App, service: s4ts.store.Service) needs { Reach } {
+    if a.busy() || a.kept(service) is .Environment { return }
+    let typed = a.writing(if service is .ElevenLabs { Field.ElevenKey } else { .SixtyKey }).trimmed()
+    if typed.is_empty() {
+        let key = a.key(service)
+        if service is .ElevenLabs { a.fields.eleven_key.set(key) } else { a.fields.sixty_key.set(key) }
+        return
+    }
+    if typed == a.key(service) || !a.keys_read { return }
+    a.save_all(a.settings(), service, .Some(typed), false)
+}
+
+fn App.ask_remove_key(mut a: App, service: s4ts.store.Service) {
+    let more = if service is .ElevenLabs { " ElevenLabs shows a key only once, so you may need to create a new one." } else { "" }
+    a.question = .Some(.{ title: "Remove key", text: "Remove your ${service.title()} API key from S4TS?$more", action: "Remove key", does: .KeyRemoved { service } })
+}
+
+fn App.remove_key(mut a: App, service: s4ts.store.Service) needs { Reach } {
+    if service is .ElevenLabs { a.fields.eleven_key.set("") } else { a.fields.sixty_key.set("") }
+    a.save_all(a.settings(), service, .Some(""), false)
+}
+
+// History
+
+/// Ask before a shorter history deletes lines.
+fn App.set_history(mut a: App, value: str) needs { Reach } {
+    let days = std.text.parse_u64(value) ?? return
+    if days == a.control.session.settings.history_days { return }
+    let count = a.log.expiring(a.control.session.history, days, a.now())
+    let does = Msg.SetHistory { days: value.clone() }
+    let title = "Keep history for"
+    match count {
+        .None => a.question = .Some(.{ title, text: "This deletes your saved history, which S4TS can't read.", action: "Delete history", does: move does })
+        .Some(0) => a.change(.HistoryDays, value)
+        .Some(n) => {
+            let lines = lines_of(n)
+            let text = if days > 0 {
+                "This deletes $lines. History keeps up to ${s4ts.core.MOST_LINES} lines from the last ${Choice.HistoryDays.shown(value)}, or fewer if they are very long."
+            } else {
+                "This deletes $lines from this computer. You can see ${if n == 1 { "it" } else { "them" }} in History until you quit S4TS."
+            }
+            a.question = .Some(.{ title, text, action: "Delete $lines", does: move does })
+        }
+    }
+}
+
+fn App.change(mut a: App, choice: Choice, value: str) needs { Reach } {
+    a.note("", false)
+    choice.put(mut a.prefs.edits, value)
+    a.apply(false)
+    if choice is .WhisperModel | .WhisperDevice | .Recognizer { a.look_again() }
+}
+
+// Whisper
+
+priv fn warm_name(model: str, device: str) -> str { "$model $device" }
+
+/// Where the chosen model is, and what to say about it.
+pub fn App.whisper_state(a: App) -> Model needs { s4ts.system.Native } {
+    let e = a.prefs.edits.clone()
+    let size = size_of(s4ts.ears.model(e.whisper_model).size)
+    if a.control.fetched(e.whisper_model) is .Some(share) { return .{ state: .Coming, text: "Downloading: ${std.f32.floor(share * 100.0).to_u64()}% of $size" } }
+    let name = warm_name(e.whisper_model, e.whisper_device)
+    if a.prefs.warming.contains(name) { return .{ state: .Coming, text: "Getting it ready…" } }
+    for (which, why) in a.prefs.cold { if which == name || which == e.whisper_model { return .{ state: .Failed, text: why.clone() } } }
+    if a.prefs.here.contains(e.whisper_model) { return .{ state: .Here, text: "This model is on this computer." } }
+    .{ state: .Missing, text: "This model isn't on this computer yet. The download is $size." }
+}
+
+fn App.prepare_whisper(mut a: App) needs { Reach } {
+    let e = a.prefs.edits.clone()
+    let name = warm_name(e.whisper_model, e.whisper_device)
+    a.prefs.cold.retain { c => c.0 != name && c.0 != e.whisper_model }
+    if s4ts.ears.model(e.whisper_model).is_here(a.control.shop.places.models) { a.warm(e.whisper_model, e.whisper_device) } else { a.control.fetch(e.whisper_model) }
+}
+
+priv fn App.warm(mut a: App, model: str, device: str) {
+    a.prefs.warming.push(warm_name(model, device))
+    a.control.jobs.push(.WarmModel { model: model.clone(), device: device.clone() })
+}
+
+/// A model has arrived, or it hasn't.
+fn App.model_came(mut a: App, model: str, problem: str) needs { Reach } {
+    a.prefs.cold.retain { c => c.0 != model }
+    if !problem.is_empty() { a.prefs.cold.push((model.clone(), problem.clone())) }
+    a.find_models()
+}
+
+fn App.model_warm(mut a: App, model: str, device: str, problem: str) {
+    let name = warm_name(model, device)
+    a.prefs.warming.retain { w => w != name }
+    a.prefs.cold.retain { c => c.0 != name }
+    if !problem.is_empty() { a.prefs.cold.push((name, problem.clone())) }
+}
+
+fn App.find_models(mut a: App) needs { std.sys.Fs } {
+    let here: Vec<str> = []
+    for m in s4ts.ears.models() { if m.is_here(a.control.shop.places.models) { here.push(m.id.clone()) } }
+    a.prefs.here = here
+}
+
+// Devices and the cable
+
+/// Notice what changes by itself while its section is open.
+fn App.look_again(mut a: App) needs { Reach } {
+    a.timers.look = 0
+    if !(a.page is .Settings) || !a.shown { return }
+    if a.section is .Calls {
+        a.timers.look = soon(3000)
+        if !a.busy() { a.find_devices(false) }
+    }
+    if a.section is .Recognition {
+        a.timers.look = soon(500)
+        a.find_models()
+    }
+}
+
+/// Look for devices. `anew` looks once more if that is under way.
+fn App.find_devices(mut a: App, anew: bool) {
+    if a.prefs.looking != 0 {
+        a.prefs.anew = a.prefs.anew || anew
+        return
+    }
+    a.prefs.anew = false
+    a.prefs.ticket += 1
+    a.prefs.looking = a.prefs.ticket
+    a.control.jobs.push(.Devices { ticket: a.prefs.ticket })
+}
+
+fn App.devices_came(mut a: App, ticket: u64, inputs: Vec<s4ts.sound.Device>, outputs: Vec<s4ts.sound.Device>, problem: str) needs { Reach } {
+    if ticket != a.prefs.looking { return }
+    a.prefs.looking = 0
+    let calls = a.page is .Settings && a.section is .Calls
+    a.prefs.inputs = inputs.clone()
+    if outputs.is_empty() && !problem.is_empty() {
+        a.prefs.outputs = .None
+        if calls { a.note(problem, true) }
+    } else if a.prefs.outputs != .Some(outputs.clone()) {
+        a.prefs.outputs = .Some(outputs.clone())
+        if calls { a.note("", false) }
+    }
+    if a.prefs.menu {
+        a.prefs.menu = false
+        if !problem.is_empty() { a.tell(problem, true) }
+        if !a.busy() && a.shown && !(inputs.is_empty() && outputs.is_empty()) { a.unfold(.Devices, a.prefs.menu_from) }
+    }
+    a.advise()
+    if a.prefs.anew { a.find_devices(false) }
+}
+
+/// The menu for devices opens as soon as they are known.
+fn App.ask_devices(mut a: App, from: ui.Id) {
+    a.prefs.menu = true
+    a.prefs.menu_from = from
+    a.find_devices(true)
+}
+
+priv fn App.connected_device(a: App, id: str) -> bool {
+    let found = a.prefs.outputs.clone() ?? return true  // Until they are known, believe the settings.
+    for d in found { if d.id == id { return true } }
+    false
+}
+
+/// Whether S4TS plays into a cable that isn't there, as far as anybody has looked.
+pub fn App.lost_cable(a: App) -> bool {
+    let chosen = a.control.session.settings.output_id.clone()
+    !chosen.is_empty() && !a.connected_device(chosen) && s4ts.sound.is_cable(s4ts.sound.device_name(chosen))
+}
+
+/// Notice that the cable is gone, such as after a restart on Linux.
+fn App.check_cable(mut a: App) {
+    let c = a.control.session.settings.clone()
+    if c.speak && s4ts.sound.is_cable(s4ts.sound.device_name(c.output_id)) { a.find_devices(true) }
+}
+
+/// A step of the guide to calls.
+pub struct Way {
+    pub title: str
+    pub note: str = ""
+    /// What its button does. Without one, there is nothing to do.
+    pub action: str = ""
+    pub enabled: bool = true
+    pub done: bool = false
+    /// The step to take next.
+    pub current: bool = false
+}
+
+/// The cable to use, as its ID and name, or blank ones.
+fn App.cable(a: App) -> (str, str) {
+    let chosen = a.control.session.settings.output_id.clone()
+    let name = s4ts.sound.device_name(chosen)
+    if !chosen.is_empty() && a.connected_device(chosen) && s4ts.sound.is_cable(name) { return (chosen, name) }
+    let found = a.prefs.outputs.clone() ?? []
+    let best = s4ts.sound.best_cable(found) ?? return ("", "")
+    (best.id.clone(), best.label.clone())
+}
+
+pub fn App.steps(a: App) -> Vec<Way> {
+    let chosen = a.control.session.settings.output_id.clone()
+    let current = if chosen.is_empty() { "" } else { s4ts.sound.device_name(chosen) }
+    let connected = chosen.is_empty() || a.connected_device(chosen)
+    let gone = if connected { "" } else { current.clone() }
+    let playing = !chosen.is_empty() && connected && s4ts.sound.is_cable(current)
+    let (_, name) = a.cable()
+    let lost = if s4ts.sound.is_cable(gone) { gone.clone() } else { "" }
+    let product = s4ts.sound.recommended()
+    let first = Way { title: "", done: !name.is_empty(), current: name.is_empty() }
+    if !name.is_empty() { first.title = "$name is installed" }
+    else if !lost.is_empty() {
+        first.title = "$lost isn't connected"
+        first.note = "S4TS is still set to play into it, so nobody can hear you. ${if product is .Some(_) { "Connect or install" } else { "Create" }} it again, or go back to your speakers below."
+    } else if product is .Some(p) {
+        first.title = "Install a virtual cable"
+        first.note = "${p.0} is a free one. Install it, restart if asked, then come back."
+    } else {
+        first.title = "Create a virtual cable"
+        first.note = "S4TS can do this for you. It lasts until you restart."
+    }
+    if name.is_empty() { first.action = if product is .Some(p) { "Get ${p.0}" } else { "Create the cable" } }
+    first.enabled = !a.prefs.making_cable
+
+    let note = "Everything you say goes to the other app instead of your speakers."
+    if !gone.is_empty() && (!name.is_empty() || lost.is_empty()) { note = "S4TS is set to play on $gone, which isn't connected. $note" }
+    let second = Way {
+        title: if playing { "S4TS plays into the cable" } else { "Play your voice into it" }
+        note: if playing { "Only the other app hears it now, so you won't." } else { note }
+        action: if playing { "" } else { "Play on ${if name.is_empty() { "the cable" } else { name.clone() }}" }
+        enabled: !name.is_empty()
+        done: playing
+        current: !name.is_empty() && !playing
+    }
+    let microphone = s4ts.sound.cable_microphone(name)
+    if microphone.is_empty() { microphone = "the other end of the cable" }
+    let third = Way {
+        title: "In the other app, choose $microphone as the microphone"
+        note: "In Discord, open User Settings, then Voice & Video, and change Input Device. If words go missing, turn off its noise suppression."
+        action: if playing || !gone.is_empty() { "Go back to my speakers" } else { "" }
+        current: playing
+    }
+    [first, second, third]
+}
+
+fn App.get_cable(mut a: App) {
+    if s4ts.sound.recommended() is .Some(p) { return a.wish(.Visit { url: p.1.clone() }) }
+    a.prefs.making_cable = true
+    a.control.jobs.push(.MakeCable)
+}
+
+fn App.cable_made(mut a: App, problem: str) {
+    a.prefs.making_cable = false
+    a.note(problem, true)
+    a.find_devices(true)
+}
+
+fn App.play_on(mut a: App, device: str) needs { Reach } {
+    let failure = a.commit(.{ output_id: device.clone(), ..a.settings() }, .ElevenLabs, .None, false)
+    if !failure.is_empty() { a.note(failure, true) }
+}
+
+// The shortcut
+
+/// Listen for the shortcut from now on.
+fn App.bind(mut a: App) needs { Reach } {
+    a.shortcut_problem = ""
+    let chord = (try s4ts.core.parse_chord(a.control.session.settings.shortcut)).ok() ?? .None
+    a.wish(.Bind { chord })
+    a.advise()
+}
+
+/// Keep the shortcut quiet while its field waits for new keys.
+fn App.hold_binding(mut a: App, held: bool) needs { Reach } {
+    if held == a.prefs.binding { return }
+    a.prefs.binding = held
+    a.wish(.WatchKeys { on: held })
+    if held { a.wish(.Bind { chord: .None }) } else if !a.quitting { a.bind() }
+}
+
+fn App.binding_failed(mut a: App, problem: str) needs { Reach } {
+    a.shortcut_problem = problem.clone()
+    a.advise()
+}
+
+/// A combination was pressed in its field.
+fn App.bound(mut a: App, chord: Option<s4ts.core.Chord>) needs { Reach } {
+    a.prefs.edits.shortcut = if chord is .Some(c) { c.to_text() } else { "" }
+    a.note("", false)
+    a.apply(false)
+    // Give the new shortcut back to the rest of the system, ready to try.
+    a.wish(.Focus { field: .None })
+}
+
+// The settings of S4TS 1
+
+fn App.import_old(mut a: App, path: str) needs { Reach } {
+    let old = try { s4ts.store.read_legacy(path)? } catch { s4ts.core.Trouble { message } => return a.note(message, true) }
+    let now = a.settings()
+    let wanted = old.apply(now)
+    let eleven = if a.eleven_kept is .Environment { "" } else { old.elevenlabs_key.clone() }
+    let sixty = if a.sixty_kept is .Environment { "" } else { old.sixtydb_key.clone() }
+    if wanted == now && eleven.is_empty() && sixty.is_empty() { return a.note("No S4TS settings were found in that file.", true) }
+    let (good, refused) = sorted(now, wanted, [])
+    let problem = "${refused.shortcut}${refused.hex_model}${refused.language}${refused.vocabulary}${refused.replacements}"
+    if !problem.is_empty() && good == now && eleven.is_empty() && sixty.is_empty() { return a.note("Not imported. $problem", true) }
+    let failure = a.commit(good, .ElevenLabs, if eleven.is_empty() { .None } else { .Some(eleven) }, false)
+    if !sixty.is_empty() { let _ = a.commit(a.settings(), .SixtyDb, .Some(sixty), false) }
+    if !failure.is_empty() { return a.note("Not imported. $failure", true) }
+    let done = if wanted.voice_name != now.voice_name && !wanted.voice_name.is_empty() { "Imported. Open Voices and choose ${wanted.voice_name} again to finish." } else { "Imported." }
+    if problem.is_empty() { a.note(done, false) } else { a.note("$done One setting was left out. $problem", true) }
+}

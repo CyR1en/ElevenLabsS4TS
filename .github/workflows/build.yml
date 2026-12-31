@@ -1,0 +1,70 @@
+# Tests S4TS and packages it on each system. The archives are at the bottom of a run's page.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD: 0.0.28
+
+jobs:
+  mac:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD/tools/install/install.sh" | sh -s -- --version "$BLOOD"
+      - run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood check && blood test
+      - run: python3 scripts/build.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: S4TS-macOS-arm64, path: dist/S4TS-*, if-no-files-found: error }
+
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, cpu: x64 }
+          - { runner: ubuntu-24.04-arm, cpu: arm64 }
+    runs-on: ${{ matrix.runner }}
+    container: debian:bookworm # Old enough for the app to run on Ubuntu 22.04 too.
+    steps:
+      - run: |
+          echo "deb http://deb.debian.org/debian bookworm-backports main" > /etc/apt/sources.list.d/backports.list
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git python3 clang-19 lld-19 llvm-19 libc6-dev libgomp1 \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libx11-dev libxi-dev libxtst-dev libxrandr-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libcurl4-openssl-dev
+          apt-get install -y --no-install-recommends -t bookworm-backports mesa-vulkan-drivers # Draws without a graphics card.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD/tools/install/install.sh" | sh -s -- --version "$BLOOD"
+      - run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: python3 scripts/build.py --libraries && cp -R build/wgpu/include build/wgpu/lib /usr/local/
+      - run: blood check && blood test
+        env: { BLOOD_CC: clang-19 }
+      - run: python3 scripts/build.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "S4TS-linux-${{ matrix.cpu }}", path: dist/S4TS-*, if-no-files-found: error }
+
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install.ps1"
+          & "$env:RUNNER_TEMP\install.ps1" -Version $env:BLOOD
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - run: blood check
+      - run: blood test
+      - run: python scripts/build.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: S4TS-Windows-x64, path: dist/S4TS-*, if-no-files-found: error }

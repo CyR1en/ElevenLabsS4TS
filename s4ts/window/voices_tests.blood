@@ -1,0 +1,166 @@
+namespace s4ts.window
+
+priv fn came(mut a: App, move voices: Vec<s4ts.voice.Voice>, problem: str) needs { Reach } { a.hear(.Voices { ticket: a.voices.loading, voices, problem: problem.clone() }) }
+
+test "a first key gets a voice that works, and a chosen voice stays" {
+    provide { Stand } {
+        let a = ready(s4ts.core.Settings { recognizer: "elevenlabs", delivery: "none" }, "")
+        let _ = asked(mut a)
+        a.type_in(.Connect, " new-key ")
+        a.handle(.Connect)
+        assert a.voices.is_trying() && asked(mut a) == "voices 1 new-key"
+        a.hear(.Voices { ticket: 1, voices: [voice("one", "Ada - Calm"), voice("two", "Bo")], problem: "" })
+        assert a.control.keys.elevenlabs == "new-key" && s4ts.trial.Locker.held() == ["new-key"]
+        assert a.settings().voice_id == "one" && a.voices_page() is .List && a.fields.connect.text == "" && a.missing(false) is .None
+        // Another account has other voices. Nobody chose this one.
+        a.handle(.ChangeKey)
+        a.type_in(.Connect, "other")
+        a.handle(.Connect)
+        a.hear(.Voices { ticket: a.voices.trying, voices: [voice("three", "Cy")], problem: "" })
+        assert a.settings().voice_id == "three" && a.voices.rows.len() == 1
+        a.handle(.UseVoice { id: "three" })
+        a.handle(.ChangeKey)
+        a.type_in(.Connect, "third")
+        a.handle(.Connect)
+        a.hear(.Voices { ticket: a.voices.trying, voices: [voice("four", "Di")], problem: "" })
+        assert a.settings().voice_id == "three" && a.voices.rows.len() == 2 && a.voices.rows[0].id == "three"
+    }
+}
+
+test "a rejected key isn't offered for saving, and a limited one is" {
+    provide { Stand } {
+        let a = ready(s4ts.core.Settings {}, "")
+        a.type_in(.Connect, "bad")
+        a.handle(.Connect)
+        let refusal = s4ts.voice.BAD_KEY
+        a.hear(.Voices { ticket: a.voices.trying, voices: [], problem: refusal.clone() })
+        assert a.voices.trouble == refusal && !a.voices.anyway && a.fields.connect.text == "bad"
+        a.type_in(.Connect, "2")
+        assert a.voices.trouble == ""
+        a.handle(.Connect)
+        a.hear(.Voices { ticket: a.voices.trying, voices: [], problem: "This key can't list voices." })
+        assert a.voices.anyway
+        a.handle(.SaveAnyway)
+        assert a.control.keys.elevenlabs == "bad2" && a.voices_page() is .List
+    }
+}
+
+test "an answer that is no longer wanted changes nothing" {
+    provide { Stand } {
+        let a = ready(known(), "old")
+        a.handle(.Show { page: .Voices })
+        let ticket = a.voices.loading
+        assert ticket != 0
+        a.set_key(.ElevenLabs, stored("new"))
+        a.refresh(true)
+        a.hear(.Voices { ticket, voices: [voice("one", "Ada")], problem: "" })
+        assert a.voices.all.is_empty() && a.voices.is_loading()
+        came(mut a, [], "No connection.")
+        assert a.voices_status() == ("No connection. You can still paste a voice ID above.", true) && a.may_change_key()
+        a.handle(.Reload)
+        came(mut a, [voice("one", "Ada")], "")
+        assert a.voices_status() == ("", false)
+        // Typing a new key, but keeping the old one.
+        a.handle(.ChangeKey)
+        a.type_in(.Connect, "x")
+        a.handle(.Connect)
+        let ticket = a.voices.trying
+        a.handle(.KeepKey)
+        a.hear(.Voices { ticket, voices: [voice("two", "Bo")], problem: "" })
+        assert a.control.keys.elevenlabs == "new" && a.voices.all[0].id == "one" && a.voices_page() is .List
+    }
+}
+
+test "a refused key leads to another one, unless the environment has it" {
+    provide { Stand } {
+        let a = ready(known(), "bad")
+        a.handle(.Show { page: .Voices })
+        came(mut a, [], s4ts.voice.BAD_KEY)
+        a.handle(.Show { page: .History })
+        assert a.talk_key().text == "Replace your API key"
+        let _ = wishes(mut a)
+        a.handle(.Press)
+        assert a.page is .Voices && a.voices_page() is .Connect && wishes(mut a) == "focus connect"
+        a.handle(.KeepKey)
+        a.set_key(.ElevenLabs, .{ value: "bad", kept: .Environment })
+        a.handle(.Press)
+        assert a.voices_page() is .List && a.talk_key().text == "Check your API key" && !a.may_change_key()
+        assert a.status().0.contains("ELEVENLABS_API_KEY")
+    }
+}
+
+test "a key connected during a job is saved after it" {
+    provide { Stand } {
+        let a = ready(known(), "old")
+        a.handle(.Show { page: .Voices })
+        came(mut a, [voice("one", "Ada")], "")
+        a.handle(.ChangeKey)
+        a.type_in(.Connect, "new")
+        a.handle(.Connect)
+        let ticket = a.voices.trying
+        a.handle(.Toggle)
+        a.hear(.Voices { ticket, voices: [voice("two", "Bo")], problem: "" })
+        assert a.busy() && a.control.keys.elevenlabs == "old"
+        a.handle(.Cancel)
+        assert !a.busy() && a.control.keys.elevenlabs == "new"
+    }
+}
+
+test "the search finds voices, and takes an ID" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        a.handle(.Show { page: .Voices })
+        came(mut a, [voice("one", "Élodie - Warm, French"), voice("two", "Bo - Deep")], "")
+        assert a.voices.rows.len() == 3 && a.voices.rows[0].id == "voice-of-ada-0001"
+        a.type_in(.Search, "warm éLO")
+        assert a.voices.rows.len() == 1
+        a.handle(.Key { field: .Search, key: .Enter, mods: .{} })
+        assert a.settings().voice_id == "one" && a.voice_title() == "Élodie"
+        a.handle(.Clear { field: .Search })
+        a.type_in(.Search, "nothing")
+        assert a.voices_status().0 == "No voices match “nothing”."
+        a.handle(.Clear { field: .Search })
+        a.type_in(.Search, "21m00Tcm4TlvDq8ikWAM")
+        assert a.voices.rows[0].about == "Use this voice ID"
+        a.handle(.Key { field: .Search, key: .Enter, mods: .{} })
+        assert a.settings().voice_id == "21m00Tcm4TlvDq8ikWAM" && a.settings().voice_name == ""
+    }
+}
+
+test "samples play one at a time, and are fetched once" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        a.handle(.Show { page: .Voices })
+        came(mut a, [voice("one", "Ada"), voice("two", "Bo")], "")
+        let _ = asked(mut a)
+        a.handle(.Sample { id: "one" })
+        let first = a.voices.sample
+        a.handle(.Sample { id: "two" })
+        a.hear(.SampleHere { ticket: first, audio: sound() })
+        a.hear(.SampleOver { ticket: first, problem: "Late." })
+        assert a.voices.playing == "two" && a.advising
+        a.hear(.SampleHere { ticket: a.voices.sample, audio: sound() })
+        a.handle(.Sample { id: "two" })
+        assert a.voices.playing == ""
+        let _ = asked(mut a)
+        a.handle(.Sample { id: "two" })
+        assert asked(mut a).ends_with("https://example.com/two 100")
+        // Leaving the page stops it.
+        a.handle(.Show { page: .History })
+        assert a.voices.playing == ""
+    }
+}
+
+test "a 60dB voice is an ID" {
+    provide { Stand } {
+        let a = ready(.{ provider: "sixtydb", ..known() }, "key")
+        a.handle(.Show { page: .Voices })
+        assert a.voices_page() is .Sixty && a.voice_title() == NO_VOICE
+        a.handle(.Clear { field: .Sixty })
+        a.type_in(.Sixty, " abc ")
+        a.handle(.UseSixty)
+        assert a.settings().sixtydb_voice_id == "abc" && a.fields.sixty.text == "abc"
+        a.hear(.Keys { elevenlabs: stored("key"), sixtydb: stored("sixty") })
+        assert a.voice_title() == "60dB voice" && a.say_again() == "Say again with 60dB"
+    }
+}

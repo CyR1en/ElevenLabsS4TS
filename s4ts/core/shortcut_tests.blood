@@ -1,0 +1,44 @@
+namespace s4ts.core
+
+fn refusal(text: str) -> str { try { let _ = parse_chord(text)?; "" } catch { Trouble { message } => message } }
+
+@target(os: "macos")
+test "a shortcut is read, written and shown" {
+    for (text, modifiers, key, shown) in [
+        ("Ctrl+Shift+Space", COMMAND | SHIFT, "Space", "⇧⌘Space")
+        ("meta+alt+pgdown", CONTROL | OPTION, "PgDown", "⌃⌥⇟")
+        ("F5", 0u32, "F5", "F5")
+        ("Alt+k", OPTION, "K", "⌥K")
+        ("Shift+F20", SHIFT, "F20", "⇧F20")
+    ] {
+        let chord = parse_chord(text)? ?? Chord { modifiers: 0, key: "" }
+        assert chord == Chord { modifiers, key: key.clone() }
+        assert chord.shown() == shown
+        assert parse_chord(chord.to_text())? == .Some(chord.clone())
+    }
+    assert parse_chord("Ctrl+Shift+Space")? is .Some(chord) && chord.to_text() == "Ctrl+Shift+Space"
+    assert parse_chord(" ")? == .None
+}
+
+@target(os: "macos")
+test "a shortcut that would get in the way is refused" {
+    for (text, part) in [
+        ("Escape", "reserved for cancelling"), ("Ctrl+Esc", "reserved for cancelling"), ("A", "Add Command, Option or Control to “A”")
+        ("Shift+Space", "so typing doesn't trigger it"), ("Ctrl+V", "paste shortcut"), ("Ctrl+K, Ctrl+C", "Use one key combination, such as ⌥⌘Space.")
+        ("Ctrl+Num+5", "Use one key combination"), ("Ctrl+F21", "can't be used"), ("Ctrl+Ö", "“⌘Ö” can't be used"), ("Ctrl+", "Use one key combination")
+    ] { assert refusal(text).contains(part) }
+    assert refusal("Ctrl+Shift+V").is_empty() && refusal("Meta+V").is_empty()
+}
+
+priv fn shown(which: u32) -> str {
+    let chord = pressed_chord(which) ?? return ""
+    chord.to_text()
+}
+
+test "a pressed combination has the name that the settings use" {
+    assert shown(1 | 1 << 8) == Chord { modifiers: COMMAND, key: "Space" }.to_text()
+    assert shown(8 | 12 << 8) == "Shift+Down"
+    assert shown(13 << 8) == "F1" && shown(32 << 8) == "F20"
+    assert shown(4 | 75 << 16) == "Alt+K"
+    assert shown(4).is_empty()
+}

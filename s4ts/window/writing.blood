@@ -1,0 +1,435 @@
+/// The window: what it shows, and what each click and key in it does.
+namespace s4ts.window
+
+/// How wide a text is in the type of a window, and where its lines can end.
+pub service Ruler default Ruler.Live {
+    fn width(host: u64, text: str, size: f32, face: u8) -> f32
+}
+
+pub layer Ruler.Live: Ruler needs { ui.WindowHost } {
+    fn width(host: u64, text: str, size: f32, face: u8) -> f32 { ui.WindowHost.measure_text(host, text, size, face.to_u64(), "") }
+}
+
+/// A part of the text that stands on one line.
+@derive(Copy, Eq)
+pub struct Row { pub from: u64, pub to: u64 }
+
+/// A selected part of a line, in points from its start.
+@derive(Copy)
+pub struct Mark { pub row: u64, pub from: f32, pub to: f32 }
+
+/// Something to go back to.
+struct Step { text: str, caret: u64, anchor: u64 }
+
+/// What someone types, on one line or several. Positions are in bytes of the text.
+pub struct Writing {
+    pub text: str = ""
+    pub caret: u64 = 0
+    /// Where the selection began. Without one, that is where the caret is.
+    pub anchor: u64 = 0
+    /// What an input method is still putting together.
+    pub composing: str = ""
+    /// Shows dots.
+    pub secret: bool = false
+    /// Has more than one line.
+    pub many: bool = false
+    pub size: f32 = 14.0
+    /// The room for a line, and how many of them are seen at most.
+    pub room: f32 = 0.0
+    pub seen: u64 = 1
+
+    // Where everything is, as of the last `lay`.
+    pub rows: Vec<Row> = []
+    pub marks: Vec<Mark> = []
+    pub row: u64 = 0
+    pub x: f32 = 0.0
+    /// The first line that is seen, and how far a single one is moved to the left.
+    pub top: u64 = 0
+    pub left: f32 = 0.0
+
+    priv before: Vec<Step> = []
+    priv after: Vec<Step> = []
+    /// Letters typed one after another are undone together.
+    priv typing: bool = false
+    /// Where the caret wants to be when it goes up and down.
+    priv goal: f32 = -1.0
+}
+
+/// How many changes can be undone.
+const MOST_STEPS: u64 = 200
+/// The most that a field holds, in bytes.
+const MOST_WRITING: u64 = 60000
+
+pub fn Writing.new(size: f32, seen: u64, secret: bool) -> Writing { Writing { size, seen, many: seen > 1, secret, rows: [Row { from: 0, to: 0 }] } }
+
+/// What was typed, without the spaces around it.
+pub fn Writing.trimmed(w: Writing) -> str { w.text.trim() }
+
+pub fn Writing.selected(w: Writing) -> bool { w.caret != w.anchor }
+
+priv fn Writing.range(w: Writing) -> (u64, u64) { if w.caret < w.anchor { (w.caret, w.anchor) } else { (w.anchor, w.caret) } }
+
+/// The selected text. Nobody can copy a secret.
+pub fn Writing.copied(w: Writing) -> str {
+    let (from, to) = w.range()
+    if w.secret { "" } else { w.text[from..to].clone() }
+}
+
+/// Another text, as if it had always been there.
+pub fn Writing.set(mut w: Writing, text: str) {
+    w.text = tidy(text, w.many)
+    w.caret = w.text.len()
+    w.anchor = w.caret
+    w.composing = ""
+    w.before = []
+    w.after = []
+    w.typing = false
+    w.top = 0
+    w.left = 0.0
+}
+
+priv fn Writing.remember(mut w: Writing) {
+    w.before.push(.{ text: w.text.clone(), caret: w.caret, anchor: w.anchor })
+    if w.before.len() > MOST_STEPS { let _ = w.before.remove(0) ?? return }
+    w.after = []
+}
+
+/// Put a text in the place of what is selected.
+priv fn Writing.put(mut w: Writing, text: str) {
+    let (from, to) = w.range()
+    w.text = "${w.text[0..from]}$text${w.text[to..w.text.len()]}"
+    w.caret = from + text.len()
+    w.anchor = w.caret
+    w.goal = -1.0
+}
+
+/// Another text, which can be undone.
+pub fn Writing.replace(mut w: Writing, text: str) {
+    w.remember()
+    w.typing = false
+    w.caret = w.text.len()
+    w.anchor = 0
+    w.put(tidy(text, w.many))
+}
+
+/// Add what was typed or pasted. A field with one line has no room for others.
+pub fn Writing.add(mut w: Writing, text: str) {
+    let clean = tidy(text, w.many)
+    if clean.is_empty() || w.text.len() + clean.len() > MOST_WRITING { return }
+    let letter = std.text.char_count(clean) == 1 && !clean.trim_view().is_empty()
+    if !(w.typing && letter && !w.selected()) { w.remember() }
+    w.typing = letter
+    w.composing = ""
+    w.put(clean)
+}
+
+/// The text without what a field can't show. Where there is one line, the ends of others are spaces.
+priv fn tidy(text: str, many: bool) -> str {
+    let out = std.text.with_capacity(text.len())
+    let text = text.replace("\r\n", "\n")
+    let end = if many { text.len() } else { text.trim_end().len() }
+    let one = text == " "
+    for c in text[0..if one { 1 } else { end }].chars() {
+        if c == '\r' || c == '\n' || c == '\u{2028}' || c == '\u{2029}' { out.push(if many { "\n" } else { " " }) }
+        else if c == '\t' { out.push(" ") }
+        else if c >= ' ' && c != '\u{7f}' { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+pub fn Writing.compose(mut w: Writing, text: str) {
+    if !text.is_empty() && w.selected() {
+        w.remember()
+        w.put("")
+    }
+    w.typing = false
+    w.composing = text.clone()
+}
+
+priv fn Writing.go(mut w: Writing, to: u64, extend: bool) {
+    w.caret = to
+    if !extend { w.anchor = to }
+    w.typing = false
+}
+
+pub fn Writing.select_all(mut w: Writing) {
+    w.anchor = 0
+    w.caret = w.text.len()
+    w.typing = false
+}
+
+/// The line that a position is on. One between two lines is on the second.
+priv fn Writing.row_of(w: Writing, at: u64) -> u64 {
+    let found: u64 = 0
+    for i in 0..w.rows.len() { if w.rows[i].from <= at { found = i } }
+    found
+}
+
+/// Whether a field needs a key for itself. The others go on to the window.
+pub fn takes_key(key: ui.KeyIn, mods: ui.Mods, many: bool) -> bool {
+    match key {
+        .Tab | .Escape => false
+        .Space => !mods.cmd && !mods.ctrl
+        .Enter => true
+        .Up | .Down => many
+        _ => !(ui.edit_key(key, mods) is .Pass)
+    }
+}
+
+/// What the window has to do after a key.
+@derive(Copy, Eq)
+pub enum Then { Nothing, Enter, Copy, Cut, Paste }
+
+pub fn Writing.press(mut w: Writing, host: u64, key: ui.KeyIn, mods: ui.Mods) -> Then needs { Ruler } {
+    if !w.composing.is_empty() { return .Nothing }
+    match key {
+        .Space => {
+            w.add(" ")
+            return .Nothing
+        }
+        .Enter => {
+            if !w.many || !mods.shift { return .Enter }
+            w.add("\n")
+            return .Nothing
+        }
+        .Up | .Down if w.many && !mods.cmd && !mods.opt => {
+            w.climb(host, key is .Down, mods.shift)
+            return .Nothing
+        }
+        .Up | .Down => {
+            w.go(if key is .Down { w.text.len() } else { 0 }, mods.shift)
+            return .Nothing
+        }
+        _ => {}
+    }
+    match ui.edit_key(key, mods) {
+        .Move { unit, right, extend } => {
+            let (from, to) = w.range()
+            if w.selected() && !extend && unit is .Grapheme { w.go(if right { to } else { from }, false) } else { w.go(w.step(w.caret, right, unit), extend) }
+            w.goal = -1.0
+        }
+        .Delete { unit, right } => {
+            if !w.selected() {
+                let to = w.step(w.caret, right, unit)
+                if to == w.caret { return .Nothing }
+                w.remember()
+                w.anchor = to
+            } else { w.remember() }
+            w.typing = false
+            w.put("")
+        }
+        .SelectAll => w.select_all()
+        .Copy => return .Copy
+        .Cut => return .Cut
+        .Paste => return .Paste
+        .Undo => w.undo(false)
+        .Redo => w.undo(true)
+        .Pass => {}
+    }
+    .Nothing
+}
+
+priv fn Writing.step(w: Writing, from: u64, right: bool, unit: ui.CaretUnit) -> u64 {
+    if w.secret && unit is .Word { return if right { w.text.len() } else { 0 } }  // It says nothing about the words.
+    if unit is .Line {
+        let row = w.rows[std.num.min(w.row, w.rows.len() - 1)]
+        // Lines from before a change may end elsewhere.
+        return std.num.min(if right { w.end_of(row) } else { row.from }, w.text.len())
+    }
+    ui.edit_step(w.text, 0, w.text.len(), from, right, unit)
+}
+
+/// The last position that is on a line, before the space where the next one begins.
+priv fn Writing.end_of(w: Writing, row: Row) -> u64 {
+    if row.to < w.text.len() && row.to > row.from && w.text.byte(row.to - 1) == 32 { row.to - 1 } else { row.to }
+}
+
+priv fn Writing.undo(mut w: Writing, again: bool) {
+    let step = if again { w.after.pop() ?? return } else { w.before.pop() ?? return }
+    let now = Step { text: w.text.clone(), caret: w.caret, anchor: w.anchor }
+    if again { w.before.push(move now) } else { w.after.push(move now) }
+    w.text = step.text.clone()
+    w.caret = step.caret
+    w.anchor = step.anchor
+    w.typing = false
+}
+
+/// Delete what is selected, after it was cut.
+pub fn Writing.cut(mut w: Writing) {
+    if !w.selected() || w.secret { return }
+    w.remember()
+    w.typing = false
+    w.put("")
+}
+
+/// Up or down a line, as near to the same place in it as can be.
+priv fn Writing.climb(mut w: Writing, host: u64, down: bool, extend: bool) needs { Ruler } {
+    let goal = if w.goal < 0.0 { w.x } else { w.goal }
+    if down && w.row + 1 >= w.rows.len() { w.go(w.text.len(), extend) }
+    else if !down && w.row == 0 { w.go(0, extend) }
+    else { w.go(w.nearest(host, if down { w.row + 1 } else { w.row - 1 }, goal), extend) }
+    w.goal = goal
+}
+
+// Where everything is
+
+/// The text as it is drawn, with what is being composed in it.
+pub fn Writing.shown(w: Writing) -> str {
+    if w.secret {
+        let out = ""
+        for _ in w.text.chars() { out.push("•") }
+        return out
+    }
+    if w.composing.is_empty() { w.text.clone() } else { "${w.text[0..w.caret]}${w.composing}${w.text[w.caret..w.text.len()]}" }
+}
+
+/// A position of the text in what is drawn.
+priv fn Writing.drawn_at(w: Writing, at: u64) -> u64 {
+    if w.secret { std.text.char_count(w.text[0..at]) * 3 } else if at >= w.caret { at + w.composing.len() } else { at }
+}
+
+/// The part of the text that a line shows, as it is drawn.
+pub fn Writing.line(w: Writing, row: Row) -> str {
+    let all = w.shown()
+    let (from, to) = (w.drawn_from(row.from), w.drawn_at(row.to))
+    all[from..to].clone()
+}
+
+/// Where a line begins in what is drawn, which is before anything composed there.
+priv fn Writing.drawn_from(w: Writing, at: u64) -> u64 { if !w.secret && at == w.caret { at } else { w.drawn_at(at) } }
+
+priv fn Writing.span(w: Writing, host: u64, all: str, from: u64, to: u64) -> f32 needs { Ruler } {
+    if to <= from { 0.0 } else { Ruler.width(host, all[from..to], w.size, s4ts.look.TEXT) }
+}
+
+/// The caret's position on a line that is nearest to so many points from its start.
+priv fn Writing.nearest(w: Writing, host: u64, row: u64, x: f32) -> u64 needs { Ruler } {
+    let line = w.rows[std.num.min(row, w.rows.len() - 1)]
+    let all = w.shown()
+    let start = w.drawn_from(line.from)
+    let last = if row + 1 < w.rows.len() { w.end_of(line) } else { line.to }
+    let at = line.from
+    let before: f32 = 0.0
+    while at < last {
+        let next = ui.next_utf8_cluster(w.text, at, last)
+        let here = w.span(host, all, start, w.drawn_at(next))
+        if x < (before + here) / 2.0 { return at }
+        before = here
+        at = next
+    }
+    at
+}
+
+/// A click or a drag, in points from the top left of the text that is seen.
+pub fn Writing.point(mut w: Writing, host: u64, x: f32, y: f32, clicks: u32, extend: bool) needs { Ruler } {
+    if w.rows.is_empty() || !w.composing.is_empty() { return }
+    let up = (y / w.pitch()).floor()
+    let row = w.top.to_i64() + up.to_i64()
+    let row = if row < 0 { 0u64 } else { std.num.min(row.to_u64(), w.rows.len() - 1) }
+    let at = w.nearest(host, row, x + w.left)
+    w.goal = -1.0
+    if clicks >= 3 || (clicks == 2 && w.secret) { return w.select_all() }
+    if clicks == 2 {
+        let (from, to) = ui.edit_run(w.text, 0, w.text.len(), at)
+        w.anchor = from
+        w.caret = to
+        w.typing = false
+        return
+    }
+    w.go(at, extend)
+}
+
+/// The height of a line.
+pub fn Writing.pitch(w: Writing) -> f32 { std.f32.round(w.size * 1.3) }
+
+/// How many lines there is room for right now.
+pub fn Writing.height(w: Writing) -> u64 { std.num.max(1, std.num.min(w.seen, w.rows.len())) }
+
+/// Break the text into lines, and find the places of the caret and of what is selected.
+pub fn Writing.lay(mut w: Writing, host: u64, room: f32) needs { Ruler } {
+    w.room = room
+    w.rows = []
+    let all = w.shown()
+    if w.many {
+        let from: u64 = 0
+        loop {
+            let end = std.text.find_from(w.text, "\n", from) ?? w.text.len()
+            w.wrap(host, all, from, end)
+            if end >= w.text.len() { break }
+            from = end + 1
+        }
+    } else { w.rows.push(.{ from: 0, to: w.text.len() }) }
+    w.row = w.row_of(w.caret)
+    let row = w.rows[w.row]
+    w.x = w.span(host, all, w.drawn_from(row.from), w.drawn_at(w.caret))
+    if w.many {
+        w.left = 0.0
+        w.x = std.f32.min(w.x, room)
+        if w.row < w.top { w.top = w.row }
+        if w.row >= w.top + w.seen { w.top = w.row + 1 - w.seen }
+        let last = w.rows.len() - w.height()
+        if w.top > last { w.top = last }
+    } else {
+        let whole = w.span(host, all, 0, all.len())
+        if w.x - w.left > room - 2.0 { w.left = w.x - room + 2.0 }
+        if w.x < w.left { w.left = w.x }
+        w.left = std.f32.max(0.0, std.f32.min(w.left, whole - room + 2.0))
+    }
+    w.marks = []
+    let (from, to) = w.range()
+    if from == to { return }
+    for i in 0..w.rows.len() {
+        let r = w.rows[i]
+        if r.to < from || r.from > to { continue }
+        let start = w.drawn_from(r.from)
+        let a = w.span(host, all, start, w.drawn_at(std.num.max(from, r.from)))
+        let b = w.span(host, all, start, w.drawn_at(std.num.min(to, r.to)))
+        // A selected end of a line shows too.
+        let b = if to > r.to && w.many { b + 4.0 } else { b }
+        if b > a { w.marks.push(.{ row: i, from: a, to: if w.many { std.f32.min(b, room + 4.0) } else { b } }) }
+    }
+}
+
+/// Break one paragraph into lines, after a space if there is one.
+priv fn Writing.wrap(mut w: Writing, host: u64, all: str, first: u64, end: u64) needs { Ruler } {
+    let from = first
+    loop {
+        if w.span(host, all, w.drawn_from(from), w.drawn_at(end)) <= w.room { break }
+        // The places where this line could end: after each space, or inside a word that is too long.
+        let ends: Vec<u64> = []
+        let at = from
+        while at < end && ends.len() < 400 {
+            at = ui.next_utf8_cluster(w.text, at, end)
+            if at < end && w.text.byte(at - 1) == 32 && w.text.byte(at) != 32 { ends.push(at) }
+        }
+        let to = w.farthest(host, all, from, ends)
+        if to == from {
+            ends = []
+            at = from
+            while at < end && ends.len() < 400 {
+                at = ui.next_utf8_cluster(w.text, at, end)
+                ends.push(at)
+            }
+            to = w.farthest(host, all, from, ends)
+            if to == from { to = ends[0] }
+        }
+        if to >= end { break }
+        w.rows.push(.{ from, to })
+        from = to
+    }
+    w.rows.push(.{ from, to: end })
+}
+
+/// The last of these ends at which the line still fits, or its start if none does.
+priv fn Writing.farthest(w: Writing, host: u64, all: str, from: u64, ends: Vec<u64>) -> u64 needs { Ruler } {
+    let low: u64 = 0
+    let high = ends.len()
+    let start = w.drawn_from(from)
+    while low < high {
+        let middle = (low + high) / 2
+        let to = ends[middle]
+        let seen = if w.text.byte(to - 1) == 32 { to - 1 } else { to }  // A space at the end may stick out.
+        if w.span(host, all, start, w.drawn_at(seen)) <= w.room { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { from } else { ends[low - 1] }
+}

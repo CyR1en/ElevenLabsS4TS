@@ -1,0 +1,36 @@
+namespace s4ts.trial
+
+/// What a test does with the stand-in for the clipboard and the app in front.
+pub service Grip {
+    fn hold(down: bool)
+    fn refuse(result: s4ts.system.Paste)
+    fn did() -> Vec<str>
+}
+
+pub struct Grasp { pub down: bool = false, pub result: s4ts.system.Paste = .Done, pub did: Vec<str> = [] }
+
+pub layer Palm: s4ts.system.Hands, Grip {
+    let grasp: std.sync.Mutex<Grasp> = std.sync.Mutex.new(Grasp {})
+    fn copy(text: str) -> bool {
+        grasp.with { mut g =>
+            g.did.push("copy $text")
+            g.result is .Done
+        }
+    }
+    fn remember() -> bool {
+        grasp.with { mut g => g.did.push("remember") }
+        true
+    }
+    fn paste(text: str) -> s4ts.system.Paste {
+        grasp.with { mut g =>
+            g.did.push("paste $text")
+            g.result
+        }
+    }
+    fn give_back() { grasp.with { mut g => g.did.push("give back") } }
+    fn holds_modifiers() -> bool { grasp.with { mut g => g.down } }
+    fn quits() -> bool { false }
+    fn hold(down: bool) { grasp.with { mut g => g.down = down } }
+    fn refuse(result: s4ts.system.Paste) { grasp.with { mut g => g.result = result } }
+    fn did() -> Vec<str> { grasp.with { mut g => g.did.clone() } }
+}

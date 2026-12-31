@@ -1,0 +1,118 @@
+namespace s4ts.cli
+
+const RECORDING: str = "/in.wav"
+
+fn read_words(line: str) -> str {
+    let words: Vec<str> = []
+    for word in line.split(" ") { words.push("$word") }
+    let order = read_order(words) catch { Misuse { message } => return "$message" }
+    let what = match order.does { .Transcribe => "transcribe", .Process => "process", .Speak => "speak" }
+    "$what|${order.what}|${order.output}|${order.recognizer}|${order.voice_id}|${order.settings}|${order.json}"
+}
+
+test "the words of a command are read" {
+    assert read_words("transcribe a.wav --json --recognizer hex") == "transcribe|a.wav||hex|||true"
+    assert read_words("process --output=b.mp3 a.wav --voice-id v1 --settings=s=1.json") == "process|a.wav|b.mp3||v1|s=1.json|false"
+    assert read_words("speak --output b.wav -- --json") == "speak|--json|b.wav||||false"
+}
+
+test "words that make no sense are refused" {
+    provide { s4ts.system.Native } {
+        for (line, part) in [
+            ("", "Choose transcribe"), ("sing a.wav", "Choose transcribe"), ("transcribe", "Which recording?"), ("speak --output a.mp3", "Which text?")
+            ("process a.wav", "needs --output"), ("transcribe a.wav b.wav", "too many: b.wav"), ("transcribe a.wav --settings", "--settings needs a value")
+            ("transcribe a.wav --output b.mp3", "no option --output"), ("speak Hi --output a.mp3 --recognizer=hex", "no option --recognizer"), ("process a.wav --post-stt", "no option --post-stt")
+            ("transcribe a.wav --recognizer sphinx", "takes whisper, hex or elevenlabs")
+        ] {
+            assert read_words(line).contains(part)
+        }
+    }
+}
+
+/// What a command prints, writes and asks for.
+struct Outcome { code: u8, out: str, err: str, requests: Vec<str>, output: Vec<u8> }
+
+/// Run a command with a key for each service, unless `keyless`. `turns` is what the servers say.
+fn tried(args: Vec<str>, settings: str, keyless: bool, heard: str, move turns: Vec<s4ts.trial.Turn>) -> Outcome needs { s4ts.system.Native } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, std.sys.Process.Test, std.sys.Stdio.Capture, s4ts.trial.Vault, s4ts.trial.Script(move turns), s4ts.trial.Ear(heard.clone()) } {
+        let places = s4ts.work.Places { root: "/root", models: "/models", library: "/library" }
+        std.sys.Fs.make_dir_all("/root")?
+        std.sys.Fs.make_dir_all("/models")?
+        std.sys.Fs.write(RECORDING, s4ts.trial.wav(100))?
+        std.sys.Fs.write("/old.mp3", s4ts.trial.wav(5))?
+        // Not read, only measured.
+        std.sys.Fs.write("/settings.json", std.bytes.of_str(settings))?
+        if !keyless { for name in ["elevenlabs", "sixtydb"] { let _ = s4ts.system.Keys.write(name, "key-of-$name") } }
+        let code = run(args, places, .{})
+        let requests: Vec<str> = []
+        for asked in s4ts.trial.Asked.asked() { requests.push(asked.url.clone()) }
+        let output = std.sys.Fs.read("/out.mp3") ?? std.sys.Fs.read("/out.wav") ?? []
+        assert std.sys.Fs.read("/old.mp3")?.len() == 16 && std.sys.Fs.read_text("/settings.json")? == settings
+        Outcome { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()?, requests, output }
+    }
+}
+
+const SCRIBE: str = r#"{"recognizer":"elevenlabs","speak":true,"delivery":"paste"}"#
+
+test "a recording becomes text, and nothing is spoken" {
+    provide { s4ts.system.Native } {
+        let result = tried(["transcribe", RECORDING, "--settings=/settings.json"], SCRIBE, false, "", [s4ts.trial.say(200, r#"{"text":" Olá, 世界 "}"#)])?
+        assert result.code == 0 && result.out == "Olá, 世界\n" && result.err == ""
+        assert result.requests.len() == 1 && result.requests[0].contains("speech-to-text")
+    }
+}
+
+test "a recording is spoken in another voice" {
+    provide { s4ts.system.Native } {
+        let settings = r#"{"speak":false,"replacements":[{"phrase":"blood lang","replacement":"Blood"}]}"#
+        let result = tried(["process", RECORDING, "--output", "/out.mp3", "--settings", "/settings.json", "--json", "--recognizer=elevenlabs", "--voice-id=Voice1"], settings, false, "", [s4ts.trial.say(200, r#"{"text":"Try blood lang"}"#), s4ts.trial.give(s4ts.trial.mp3())])?
+        assert result.code == 0 && result.out == "${r#"{"original":"Try blood lang","spoken":"Try Blood","final":"Try Blood","output":"/out.mp3","error":null}"#}\n"
+        assert result.requests.len() == 2 && result.requests[1].contains("text-to-speech/Voice1") && result.output.len() == 100
+    }
+}
+
+test "text needs no recognizer" {
+    provide { s4ts.system.Native } {
+        let result = tried(["speak", "Hello", "--output=/out.wav", "--settings=/settings.json", "--voice-id=v60"], r#"{"provider":"sixtydb","recognizer":"hex"}"#, false, "", [s4ts.trial.fall(.Offline)])?
+        assert result.code == 1 && result.err.contains("Error: ") && result.err.contains("60db") && result.requests.len() == 1 && result.output.is_empty()
+    }
+}
+
+test "an output that can't be written costs nothing" {
+    provide { s4ts.system.Native } {
+        for (path, part) in [("/old.mp3", "already exists"), ("/out.wav", "End --output with .mp3"), ("/no/a.mp3", "The folder /no does not exist")] {
+            let result = tried(["speak", "Hello", "--output=$path"], "{}", false, "", [s4ts.trial.fall(.Offline)])?
+            assert result.code == 1 && result.err.contains(part) && result.requests.is_empty() && result.out == ""
+        }
+    }
+}
+
+test "without a key nothing is recognized" {
+    provide { s4ts.system.Native } {
+        let result = tried(["process", RECORDING, "--output=/out.mp3"], "{}", true, "Hello", [s4ts.trial.fall(.Offline)])?
+        assert result.code == 1 && result.err.contains("Add an ElevenLabs key") && result.requests.is_empty()
+    }
+}
+
+test "a transcript is shown if the voice fails" {
+    provide { s4ts.system.Native } {
+        let result = tried(["process", RECORDING, "--output=/out.mp3", "--settings=/settings.json"], SCRIBE, false, "", [s4ts.trial.say(200, r#"{"text":"Try blood lang"}"#), s4ts.trial.say(500, "secret")])?
+        assert result.code == 1 && result.out == "" && result.err.contains("Original text: Try blood lang") && !result.err.contains("secret") && result.output.is_empty()
+    }
+}
+
+test "silence is not spoken" {
+    provide { s4ts.system.Native } {
+        let result = tried(["process", RECORDING, "--output=/out.mp3", "--settings=/settings.json", "--json"], SCRIBE, false, "", [s4ts.trial.say(200, r#"{"text":""}"#)])?
+        assert result.code == 1 && result.out.contains("No speech detected") && result.out.contains(r#""output":null"#) && result.requests.len() == 1
+    }
+}
+
+test "settings that can't be used are named" {
+    provide { s4ts.system.Native } {
+        let result = tried(["transcribe", RECORDING, "--settings=/settings.json"], "[]", false, "", [s4ts.trial.fall(.Offline)])?
+        assert result.code == 1 && result.err == "Error: /settings.json is not a valid settings file.\n"
+        let result = tried(["transcribe", RECORDING, "--settings=/none.json"], "{}", false, "", [s4ts.trial.fall(.Offline)])?
+        assert result.code == 1 && result.err.contains("There is no settings file /none.json")
+    }
+}

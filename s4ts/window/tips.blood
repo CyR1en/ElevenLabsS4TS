@@ -1,0 +1,84 @@
+namespace s4ts.window
+
+/// How long the pointer rests on something until its note shows, in milliseconds.
+const RESTS: u64 = 600
+
+/// A note beside the pointer, for what has no words of its own.
+pub struct Tip {
+    pub text: str
+    pub of: ui.Id
+    pub at: ui.Rect = ui.Rect.zero()
+}
+
+/// What to say about the control under the pointer. Blank if that says it all by itself.
+fn App.tip_of(a: App, id: ui.Id) -> str {
+    let under = ui.Id.root().child("all").child("shell").child("column").child("under")
+    if id == under.child("keys").child("sound") { return "Microphone: ${a.device(true)}\nPlays on: ${a.device(false)}" }
+    if id == under.child("voice").child("change") { return "Choose another voice" }
+    if id == under.child("now").child("stage").child("cancel") { return "Cancel (Esc)" }
+    if id == under.child("now").child("links").child("again") { return "Recognize the last recording again" }
+    let page = page_id()
+    match a.page {
+        .History => {
+            if id == page.child("composer").child("keys").child("file") { return "Use a recording (WAV or MP3)" }
+            if id == page.child("only").child("file") { return "Open a WAV or MP3 file" }
+            if id == page.child("said").child("bar").child("options") { return "History options" }
+            for line in a.past.lines {
+                if !line.day.is_empty() { continue }
+                let foot = a.list_id().child("lines").child("line").index(line.id).child("words").child("foot")
+                if id == foot.child("listen") { return if line.sound { "Play again" } else { "${a.say_again()}. Uses voice credits." } }
+                if id == foot.child("copy") { return "Copy" }
+                if id == foot.child("more") { return "More" }
+            }
+        }
+        .Voices => {
+            if id == page.child("top").child("find").child("reload") { return "Reload voices" }
+            let (first, end) = a.rows_in_sight()
+            for i in first..end {
+                if id != a.voice_row_id(i) { continue }
+                let voice = a.voices.rows[i].clone()
+                let (name, inside) = s4ts.voice.split_name(voice.name)
+                let about = if inside.is_empty() { voice.about.clone() } else { inside }
+                return "$name\n${if about.is_empty() { "" } else { "$about\n" }}Voice ID ${voice.id}"
+            }
+        }
+        .Settings => {}
+    }
+    ""
+}
+
+/// The pointer is over another control now, or presses this one.
+fn App.point_to(mut a: App, id: ui.Id, down: bool) -> bool needs { std.sys.Clock } {
+    if down { a.timers.tip = 0 } else if id != a.pointed { a.timers.tip = if id.is_none() { 0 } else { soon(RESTS) } }
+    let gone = a.tip is .Some(_) && (down || id != a.pointed)
+    if gone { a.tip = .None }
+    a.pointed = id
+    gone
+}
+
+fn App.show_tip(mut a: App) {
+    let text = a.tip_of(a.pointed)
+    if !text.is_empty() && a.menu is .None && a.question is .None { a.tip = .Some(.{ text, of: a.pointed }) }
+}
+
+fn tip_over(mut v: ui.View<Msg>, a: App, art: Art, tip: Tip) {
+    let look = art.look
+    let font = type_of(13.0, s4ts.look.TEXT)
+    let lines = tip.text.split("\n")
+    let wide: f32 = 0.0
+    for line in lines { wide = std.f32.max(wide, std.f32.ceil(v.measure_text(line, font))) }
+    wide = std.f32.min(wide + 18.0, a.width - 16.0)
+    let high = 18.0 * lines.len().to_f32() + 12.0
+    let x = std.f32.max(8.0, std.f32.min(tip.at.x + tip.at.w / 2.0 - wide / 2.0, a.width - 8.0 - wide))
+    let y = tip.at.y + tip.at.h + 6.0
+    if y + high > a.height - 8.0 { y = tip.at.y - 6.0 - high }
+    v.col("tip", .{ w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }, style: v.style(.{ overlay: true, blocks_input: false }) }) { mut v =>
+        let style = v.style(.{ bg: .Some(s4ts.look.ink(look.field)), border_w: 1.0, border: .Some(s4ts.look.ink(look.edge)), radius: 7.0 })
+        v.col("box", .{ w: .Fixed { pt: wide }, h: .Fixed { pt: high }, pad: ui.Insets.xy(9.0, 6.0), style }) { mut v =>
+            for i in 0..lines.len() {
+                v.col_at("line", i, .{ w: .Fill, h: .Fixed { pt: 18.0 }, justify: .Center }) { mut v => elided(mut v, "words", lines[i], "", wide - 16.0, 13.0, s4ts.look.TEXT, if i == 0 || lines.len() < 3 && !(a.page is .Voices) { look.ink } else { look.soft }) }
+            }
+        }
+    }
+    v.decorative()
+}

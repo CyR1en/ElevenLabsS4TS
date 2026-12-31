@@ -1,0 +1,176 @@
+namespace s4ts.window
+
+/// Above the tabs, where the buttons of a Mac's window would be on the other side.
+priv fn top_of_panel() -> f32 { if std.os.target() is .Linux { 14.0 } else { 32.0 } }
+
+/// The corners of the light on the edge. Drawn like this, they follow those that macOS cuts.
+const RIM: f32 = 38.0
+
+const PAGES: [Page; 3] = [.History, .Voices, .Settings]
+
+priv fn page_at(i: u64) -> Msg { .Show { page: PAGES[i] } }
+
+/// The whole window: the shell of frosted glass, with the voice and the talk key on it, and the
+/// panel that floats on it.
+pub fn draw_window(a: App, art: Art, mut v: ui.View<Msg>) {
+    let look = art.look
+    // Without the desktop behind it, the shell is painted, with light from above.
+    let ground = if a.clear { v.style(.{ bg: .Some(look.glass()) }) }
+        else { v.style(.{ gradient: .Some(.{ from: ui.Color.over_srgb(s4ts.look.ink(look.body), s4ts.look.ink(0xFFFFFF), look.shine), to: s4ts.look.ink(look.body), vertical: true }) }) }
+    v.stack("all", .{ w: .Fill, h: .Fill }) { mut v =>
+        v.rect("ground", .{ w: .Fill, h: .Fill, style: ground })
+        grain(mut v, a, art)
+        if a.clear && std.os.target() is .MacOs { v.rect("rim", .{ w: .Fill, h: .Fill, style: v.style(.{ radius: RIM, squircle: true, border_w: 1.0, border: .Some(look.thin(0xFFFFFF, 0.65 * look.lit)) }) }) }
+        v.row("shell", .{ w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: s4ts.look.GAP, right: s4ts.look.GAP, bottom: s4ts.look.GAP } }) { mut v =>
+            column(mut v, a, art)
+            panel(mut v, a, art)
+        }
+        if a.menu is .Some(m) && m.at.w > 0.0 { menu_over(mut v, a, art, m) }
+        if a.question is .Some(q) { question_over(mut v, art, q) }
+        if a.tip is .Some(tip) && tip.at.w > 0.0 { tip_over(mut v, a, art, tip) }
+        window_keys(mut v, a)
+    }
+}
+
+/// The grain of the glass, in as many pieces as the window needs.
+priv fn grain(mut v: ui.View<Msg>, a: App, art: Art) {
+    if art.grain.is_none() { return }
+    let side = s4ts.look.GRAIN.to_f32() / art.scale
+    v.col("grain", .{ w: .Fill, h: .Fill }) { mut v =>
+        for y in 0..(a.height / side).ceil().to_u64() {
+            v.row("$y", .{ w: .Fill, h: .Fixed { pt: side } }) { mut v =>
+                for x in 0..(a.width / side).ceil().to_u64() {
+                    v.image("$x", .{ w: side, h: side }, art.grain)
+                    v.decorative()
+                }
+            }
+        }
+    }
+}
+
+/// What the keys do that no field wants.
+priv fn window_keys(mut v: ui.View<Msg>, a: App) {
+    let main = ui.Mods { cmd: true }  // Elsewhere than on a Mac, this is Ctrl.
+    v.key(.Escape, .{}, .Escape)
+    v.key(.Char { ch: 44 }, main, .Preferences)
+    v.key(.Char { ch: 119 }, main, .Close)
+    v.key(.Char { ch: 113 }, main, .Quit)
+}
+
+/// The keys of an open menu. Those of the window rest until it closes.
+priv fn menu_keys(mut v: ui.View<Msg>) {
+    v.key(.Escape, .{}, .Escape)
+    v.key(.Up, .{}, .Step { down: false })
+    v.key(.Down, .{}, .Step { down: true })
+    v.key(.Tab, .{}, .Step { down: true })
+    v.key(.Tab, .{ shift: true }, .Step { down: false })
+    v.key(.Enter, .{}, .Pick)
+    v.key(.Space, .{}, .Pick)
+}
+
+/// The same for a question.
+priv fn question_keys(mut v: ui.View<Msg>, q: Question) {
+    v.key(.Escape, .{}, .Answer { yes: false })
+    v.key(.Enter, .{}, .Answer { yes: q.on })
+    v.key(.Space, .{}, .Answer { yes: q.on })
+    for key in [ui.KeyIn.Left, ui.KeyIn.Right, ui.KeyIn.Tab] { v.key(key, .{}, .Other) }
+    v.key(.Tab, .{ shift: true }, .Other)
+}
+
+/// How wide the pages are.
+priv fn App.page_width(a: App) -> f32 { a.width - COLUMN - s4ts.look.GAP - 2.0 * s4ts.look.INSET }
+
+priv fn panel(mut v: ui.View<Msg>, a: App, art: Art) {
+    let look = art.look
+    let face = s4ts.look.ink(look.panel)
+    let edge = ui.Color.over_srgb(face, s4ts.look.ink(0xFFFFFF), 0.65 * look.lit)
+    let style = v.style(.{ bg: .Some(look.pane()), radius: s4ts.look.PANEL, border_w: 1.0, border: .Some(edge) })
+    v.col("panel", .{ w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets { left: s4ts.look.INSET, top: top_of_panel(), right: s4ts.look.INSET, bottom: s4ts.look.INSET }, style }) { mut v =>
+        let now: u64 = 0
+        for i in 0..PAGES.len() { if PAGES[i] == a.page { now = i } }
+        tabs(mut v, art, "pages", ["History", "Voices", "Settings"], now, false, page_at)
+        let wide = a.page_width()
+        match a.page {
+            .History => history_page(mut v, a, art, wide)
+            .Voices => voices_view(mut v, a, art, wide)
+            .Settings => settings_view(mut v, a, art, wide)
+        }
+    }
+}
+
+/// How far an item is from the edges of its menu.
+const MARK: f32 = 26.0
+const AFTER: f32 = 22.0
+
+/// A menu over everything. A click beside it only closes it.
+priv fn menu_over(mut v: ui.View<Msg>, a: App, art: Art, m: Menu) {
+    let look = art.look
+    let font = type_of(14.0, s4ts.look.TEXT)
+    let wide: f32 = 0.0
+    let high: f32 = 12.0
+    for item in m.items {
+        wide = std.f32.max(wide, std.f32.ceil(v.measure_text(item.title, font)))
+        high += if item.kind is .Rule { 11.0 } else { 33.0 }
+    }
+    wide = std.f32.min(wide + MARK + AFTER + 12.0, a.width - 16.0)
+    if m.of is .Values { .. } { wide = std.f32.max(wide, m.at.w) }
+    high = std.f32.min(high, a.height - 16.0)
+    // Below what opened it, or above that if there is no room.
+    let y = m.at.y + m.at.h + 4.0
+    if y + high > a.height - 8.0 { y = if m.at.y - 4.0 - high >= 8.0 { m.at.y - 4.0 - high } else { std.f32.max(8.0, a.height - 8.0 - high) } }
+    let ends = m.of is .Past | .Line { .. }
+    let x = std.f32.max(8.0, std.f32.min(if ends { m.at.x + m.at.w - wide } else { m.at.x }, a.width - 8.0 - wide))
+    v.stack("menu", .{ w: .Fill, h: .Fill, style: v.style(.{ overlay: true, blocks_input: true }) }) { mut v =>
+        menu_keys(mut v)
+        v.button_box("beside", "", .Fill, .Fill, v.style(.{ bg: .Some(ui.Color.clear()) }), .Fold)
+        v.decorative()
+        v.col("place", .{ w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let style = v.style(.{ bg: .Some(s4ts.look.ink(look.field)), border_w: 1.0, border: .Some(s4ts.look.ink(look.edge)), radius: 12.0, clip_children: true })
+            v.col("items", .{ w: .Fixed { pt: wide }, h: .Fixed { pt: high }, pad: ui.Insets.xy(6.0, 6.0), style }) { mut v =>
+                v.scroll("list", .{ w: .Fill, h: .Fill }) { mut v => for i in 0..m.items.len() { menu_item(mut v, art, m, i, wide) } }
+            }
+        }
+    }
+}
+
+priv fn menu_item(mut v: ui.View<Msg>, art: Art, m: Menu, at: u64, wide: f32) {
+    let look = art.look
+    let item = m.items[at].clone()
+    if item.kind is .Rule {
+        v.col_at("rule", at, .{ w: .Fill, h: .Fixed { pt: 11.0 }, justify: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => rule(mut v, art, "line") }
+        return
+    }
+    let on = at == m.on && item.enabled
+    let style = v.style(.{ bg: .Some(if on { s4ts.look.ink(look.chosen) } else { ui.Color.clear() }), radius: 7.0 })
+    v.row_at("item", at, .{ w: .Fill, h: .Fixed { pt: 33.0 }, align: .Center, style }) { mut v =>
+        v.row("mark", .{ w: .Fixed { pt: MARK }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            if item.kind is .Chosen {
+                v.image("done", .{ w: 14.0, h: 14.0 }, art.icon(.Done, look.ink, 18))
+                v.decorative()
+            }
+        }
+        elided(mut v, "words", item.title, "", wide - 12.0 - MARK - 8.0, 14.0, s4ts.look.TEXT, if item.enabled { look.ink } else { look.faint })
+    }
+    v.describe_label("${item.title}${if item.kind is .Chosen { ", chosen" } else { "" }}")
+    if !item.enabled { return }
+    v.on_click(.Choose { index: at })
+    if !on { v.on_input(|move e| if e.kind is .Move { ui.Reply.Send(Msg.Hover { index: at }) } else { ui.Reply.Pass }) }
+}
+
+/// Something to answer before anything else.
+priv fn question_over(mut v: ui.View<Msg>, art: Art, q: Question) {
+    let look = art.look
+    v.col("question", .{ w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(.{ bg: .Some(s4ts.look.tinted(0x000000, if look.dark { 0.45 } else { 0.25 })), overlay: true, blocks_input: true }) }) { mut v =>
+        question_keys(mut v, q)
+        let style = v.style(.{ bg: .Some(s4ts.look.ink(look.panel)), border_w: 1.0, border: .Some(s4ts.look.ink(look.edge)), radius: s4ts.look.PANEL - 4.0 })
+        v.col("card", .{ w: .Fixed { pt: 380.0 }, h: .Hug, gap: 8.0, pad: ui.Insets.xy(22.0, 20.0), style }) { mut v =>
+            prose(mut v, "title", q.title, 16.0, s4ts.look.STRONG, look.ink)
+            v.describe_heading()
+            prose(mut v, "text", q.text, 14.0, s4ts.look.TEXT, look.soft)
+            v.row("answers", .{ w: .Fill, h: .Hug, justify: .End, gap: 8.0, pad: ui.Insets { left: 0.0, top: 10.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                button(mut v, art, "no", "Cancel", if q.on { .Usual } else { .Main }, true, .None, .Answer { yes: false })
+                button(mut v, art, "yes", q.action, if q.on { .Main } else { .Usual }, true, .None, .Answer { yes: true })
+            }
+        }
+    }
+}

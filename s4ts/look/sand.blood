@@ -1,0 +1,245 @@
+/// The sand on the plate, and the light behind it, as one picture that is drawn anew for each
+/// frame while it moves.
+namespace s4ts.look
+
+const GRID: u64 = 256
+/// Grains for each pixel of the plate's width. A smaller plate needs less sand, or the figure
+/// would silt up.
+const PER_PIXEL: u64 = 26
+/// How much room there is around the sand.
+const PAD: f32 = 0.04
+/// How much of the sand, from its edge in, thins out.
+const THIN: f32 = 0.045
+/// The shape of the light behind it: 2 is a circle, and more is squarer.
+const SPREAD: f32 = 2.6
+/// Frames after which still sand stops being simulated.
+pub const SETTLED: u64 = 120
+
+/// The step from each cell towards the nearest still line, and how much it shakes.
+pub struct Drift {
+    priv wave: Option<Wave> = .None
+    priv across: Vec<f32> = []
+    priv down: Vec<f32> = []
+    priv loose: Vec<f32> = []
+}
+
+/// The plate's height at a point, and its slope across and down.
+priv fn height_at(w: Wave, x: f32, y: f32) -> (f32, f32, f32) {
+    let height: f32 = 0.0
+    let across: f32 = 0.0
+    let down: f32 = 0.0
+    let parts: [(f32, f32, f32); 2] = [(w.n, w.m, 1.0), (w.p, w.q, w.second)]
+    for i in 0..2 {
+        let (a, b, strength) = parts[i]
+        if strength == 0.0 { continue }
+        let turns: [(f32, f32, f32); 2] = [(a, b, strength), (b, a, strength * w.symmetry)]
+        for k in 0..2 {
+            let (along, up, sign) = turns[k]
+            let (sx, cx) = std.f32.sin_cos(along * x)
+            let (sy, cy) = std.f32.sin_cos(up * y)
+            height += sign * cy * cx
+            across -= sign * std.f32.PI * along * cy * sx
+            down -= sign * std.f32.PI * up * sy * cx
+        }
+    }
+    (height, across, down)
+}
+
+fn Drift.follow(mut d: Drift, wave: Wave) {
+    if d.wave is .Some(now) && now == wave { return }
+    d.wave = .Some(wave)
+    d.across.clear()
+    d.down.clear()
+    d.loose.clear()
+    for row in 0..GRID {
+        let y = (row.to_f32() + 0.5) / GRID.to_f32() * std.f32.PI
+        for column in 0..GRID {
+            let x = (column.to_f32() + 0.5) / GRID.to_f32() * std.f32.PI
+            let (height, across, down) = height_at(wave, x, y)
+            let pull = -height / (across * across + down * down + 4.0)
+            d.across.push(pull * across)
+            d.down.push(pull * down)
+            d.loose.push(0.25 + std.f32.min(std.f32.abs(height), 1.0) * 0.75)
+        }
+    }
+}
+
+pub struct Sand {
+    priv xs: Vec<f32> = []
+    priv ys: Vec<f32> = []
+    priv weights: Vec<f32> = []
+    priv random: std.rand.Rng
+    priv drift: Drift = Drift {}
+}
+
+pub fn Sand.new(grains: u64) -> Sand {
+    let random = std.rand.seeded(7)
+    let xs = Vec.with_capacity<f32>(grains)
+    let ys = Vec.with_capacity<f32>(grains)
+    let weights = Vec.with_capacity<f32>(grains)
+    for _ in 0..grains {
+        xs.push(random.unit_f32())
+        ys.push(random.unit_f32())
+        weights.push(random.range_f32(0.35, 1.0))
+    }
+    Sand { xs: move xs, ys: move ys, weights: move weights, random }
+}
+
+priv fn cell(at: f32) -> u64 {
+    std.num.min((at * GRID.to_f32()).to_u64(), GRID - 1)
+}
+
+/// Bounce off the rim.
+priv fn inside(at: f32) -> f32 {
+    std.f32.clamp(1.0 - std.f32.abs(1.0 - std.f32.abs(at)), 0.002, 0.998)
+}
+
+pub fn Sand.step(mut s: Sand, wave: Wave, pull: f32, shake: f32) {
+    s.drift.follow(wave)
+    for i in 0..s.xs.len() {
+        let at = cell(s.ys[i]) * GRID + cell(s.xs[i])
+        let far = 0.0022 + shake * s.drift.loose[at]
+        s.xs[i] = inside(s.xs[i] + pull * s.drift.across[at] + s.random.normal_f32() * far)
+        s.ys[i] = inside(s.ys[i] + pull * s.drift.down[at] + s.random.normal_f32() * far)
+    }
+}
+
+/// Drop a few grains somewhere new. Otherwise they pile up on the nearest lines.
+pub fn Sand.scatter(mut s: Sand, share: f32) {
+    let count = (s.xs.len().to_f32() * share).to_u64()
+    for _ in 0..count {
+        let i = s.random.below(s.xs.len())
+        s.xs[i] = s.random.unit_f32()
+        s.ys[i] = s.random.unit_f32()
+    }
+}
+
+pub fn Sand.settle(mut s: Sand, wave: Wave) {
+    if wave == LOOSE.wave {
+        for i in 0..s.xs.len() {
+            s.xs[i] = s.random.unit_f32()
+            s.ys[i] = s.random.unit_f32()
+        }
+    }
+    for _ in 0..SETTLED { s.step(wave, 0.3, 0.0) }
+}
+
+/// The light behind the plate: its colour and strength.
+@derive(Copy)
+pub struct Light {
+    pub tint: u32
+    pub strength: f32 = 0.0
+}
+
+/// A picture of the plate with its light, in straight BGRA, and the room to make the next one.
+pub struct Picture {
+    pub side: u64 = 0
+    pub pixels: Vec<u8> = []
+    priv density: Vec<f32> = []
+    priv glow: Vec<f32> = []
+}
+
+pub fn Picture.new() -> Picture { Picture {} }
+
+/// A light behind frosted glass, which spreads it until it has no edge.
+priv fn Picture.size(mut p: Picture, side: u64) {
+    if p.side == side { return }
+    p.side = side
+    p.pixels = Vec.filled(side * side * 4, 0)
+    p.density = Vec.filled(side * side, 0.0)
+    p.glow = Vec.with_capacity(side * side)
+    let half = side.to_f32() / 2.0
+    let far = Vec.with_capacity<f32>(side)
+    for i in 0..side {
+        far.push(std.f32.pow(std.f32.abs(i.to_f32() + 0.5 - half) / half, SPREAD))
+    }
+    for y in 0..side {
+        for x in 0..side {
+            let out = std.f32.min(std.f32.pow(far[x] + far[y], 1.0 / SPREAD), 1.0)
+            let c = std.f32.cos(out * std.f32.HALF_PI)
+            p.glow.push(c * c)
+        }
+    }
+}
+
+/// Draw the sand in the middle of `side` pixels, with `around` of them on each side for the
+/// light. `ground` is the colour that it lies on, and `whole` says that the plate is a circle.
+pub fn Sand.draw(s: Sand, mut p: Picture, side: u64, around: u64, grain: u64, ink: u32, behind: Light, ground: u32, whole: bool) {
+    p.size(side)
+    for i in 0..p.density.len() { p.density[i] = 0.0 }
+    let plate = side - 2 * around
+    let pad = (plate.to_f32() * PAD).to_u64()
+    let floor = plate - 2 * pad
+    let from = around + pad
+    let count = std.num.min(floor / grain * PER_PIXEL, s.xs.len())
+    let room = (floor - grain).to_f32()
+    for i in 0..count {
+        let x = s.xs[i]
+        let y = s.ys[i]
+        // It thins out at the edge instead of stopping there.
+        let rim = if whole { 0.5 - std.f32.hypot(x - 0.5, y - 0.5) }
+            else { std.f32.min(std.f32.min(x, 1.0 - x), std.f32.min(y, 1.0 - y)) }
+        let weight = s.weights[i] * ui.clamp01(rim / THIN)
+        let left = from + (x * room).to_u64()
+        let top = from + (y * room).to_u64()
+        for dy in 0..grain {
+            for dx in 0..grain {
+                let at = (top + dy) * side + left + dx
+                p.density[at] = p.density[at] + weight
+            }
+        }
+    }
+    let red = ((ink >> 16) & 255).to_f32()
+    let green = ((ink >> 8) & 255).to_f32()
+    let blue = (ink & 255).to_f32()
+    let back_red = ((behind.tint >> 16) & 255).to_f32()
+    let back_green = ((behind.tint >> 8) & 255).to_f32()
+    let back_blue = (behind.tint & 255).to_f32()
+    let lit = behind.strength > 0.02
+    let under: [f32; 3] = [(ground & 255).to_f32(), ((ground >> 8) & 255).to_f32(), ((ground >> 16) & 255).to_f32()]
+    for i in 0..p.density.len() {
+        let thick = p.density[i]
+        let light = if lit { p.glow[i] * behind.strength } else { 0.0 }
+        let at = i * 4
+        if thick == 0.0 && light == 0.0 {
+            p.pixels[at + 3] = 0
+            continue
+        }
+        let sand = if thick == 0.0 { 0.0 } else { 1.0 - std.f32.exp(-1.25 * thick) }
+        let rest = light * (1.0 - sand)
+        let alpha = sand + rest
+        let top: [f32; 3] = [(blue * sand + back_blue * rest) / alpha, (green * sand + back_green * rest) / alpha, (red * sand + back_red * rest) / alpha]
+        // The channel in which it stands out most decides how clear it is.
+        let most: u64 = 0
+        for c in 0..3 {
+            p.pixels[at + c] = (top[c] + 0.5).to_u8()
+            if std.f32.abs(top[c] - under[c]) > std.f32.abs(top[most] - under[most]) { most = c }
+        }
+        p.pixels[at + 3] = (thinned(alpha, top[most] / 255.0, under[most] / 255.0) * 255.0 + 0.5).to_u8()
+    }
+}
+
+/// A small, still version of a figure for lists, in straight RGBA.
+pub fn engraving(shape: Figure, pixels: u64, scale: f32, look: Finish) -> Vec<u8> {
+    let out = Vec.filled<u8>(pixels * pixels * 4, 0)
+    let pad = std.f32.round(pixels.to_f32() * 0.05).to_u64()
+    let inner = pixels - 2 * pad
+    let width = std.f32.max(0.75 * scale, inner.to_f32() / 44.0)
+    let ink = sand_ink(shape.tint, look)
+    for row in 0..inner {
+        let y = (row.to_f32() + 0.5) / inner.to_f32() * std.f32.PI
+        for column in 0..inner {
+            let x = (column.to_f32() + 0.5) / inner.to_f32() * std.f32.PI
+            let (height, across, down) = height_at(shape.wave, x, y)
+            let far = std.f32.abs(height) / std.f32.sqrt(across * across + down * down + 0.6) * inner.to_f32()
+            let alpha = ui.clamp01(width / 2.0 + 0.5 - far)
+            if alpha == 0.0 { continue }
+            let at = ((row + pad) * pixels + column + pad) * 4
+            out[at] = ((ink >> 16) & 255).to_u8()
+            out[at + 1] = ((ink >> 8) & 255).to_u8()
+            out[at + 2] = (ink & 255).to_u8()
+            out[at + 3] = (thinned(alpha, ((ink >> 16) & 255).to_f32() / 255.0, ((look.panel >> 16) & 255).to_f32() / 255.0) * 255.0).to_u8()
+        }
+    }
+    out
+}

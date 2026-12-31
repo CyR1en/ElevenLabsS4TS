@@ -1,0 +1,94 @@
+namespace s4ts.core
+
+/// Match whole phrases, including accented words. Each offset refers to the
+/// original UTF-8 string, even when a folded character has a different width.
+priv fn word_at(text: str, at: u64) -> bool {
+    if at >= text.len() { return false }
+    let c = std.text.decode_char(text, at).c
+    c == '_' || std.text.is_alphanumeric(c)
+}
+
+priv fn match_end(text: str, at: u64, phrase: str) -> u64 {
+    if phrase.is_empty() { return at }
+    if at > 0 && word_at(text, std.text.char_start_before(text, at)) && word_at(phrase, 0) {
+        return at
+    }
+    let end = at
+    for want in phrase.chars() {
+        if end == text.len() { return at }
+        let got = std.text.decode_char(text, end)
+        if std.text.fold_char(want) != std.text.fold_char(got.c) { return at }
+        end += got.len
+    }
+    if word_at(text, end) && word_at(phrase, std.text.char_start_before(phrase, phrase.len())) {
+        return at
+    }
+    end
+}
+
+/// The longest match wins. Inserted text isn't processed a second time.
+pub fn prepare(text: str, rules: Vec<Replacement>) -> str fails { Trouble } {
+    let input = text.trim()
+    require(!input.is_empty(), "No speech detected. Try again closer to the microphone.")?
+    require(input.len() <= 65536, "This transcript is too long. Try a shorter recording.")?
+    if rules.is_empty() { return move input }
+    let at: u64 = 0
+    let out = ""
+    while at < input.len() {
+        let end = at
+        let chosen: u64 = 0
+        for i in 0..rules.len() {
+            let next = match_end(input, at, rules[i].phrase)
+            if next > end {
+                end = next
+                chosen = i
+            }
+        }
+        if end > at {
+            out.push(rules[chosen].replacement)
+            at = end
+        } else {
+            let ch = std.text.decode_char(input, at)
+            std.text.push_char(mut out, ch.c)
+            at += ch.len
+        }
+        require(out.len() <= 65536, "The replacement rules produced too much text.")?
+    }
+    let result = out.trim()
+    require(!result.is_empty(), "The replacement rules removed all speech.")?
+    result
+}
+
+/// The text on one line, with single spaces.
+pub fn flat(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let gap = false
+    for c in text.chars() {
+        if std.text.is_whitespace(c) {
+            gap = !out.is_empty()
+        } else {
+            if gap { out.push(" ") }
+            gap = false
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+/// The first characters of a text.
+pub fn beginning(text: str, most: u64) -> str {
+    let out = ""
+    let left = most
+    for c in text.chars() {
+        if left == 0 { break }
+        left -= 1
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+/// The text with a capital at its start.
+pub fn capital(text: str) -> str {
+    let first = beginning(text, 1)
+    "${std.text.upper(first)}${text[first.len()..text.len()]}"
+}

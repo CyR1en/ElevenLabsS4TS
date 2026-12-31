@@ -1,0 +1,62 @@
+/// Voices, and the two services that speak with them.
+namespace s4ts.voice
+
+
+@derive(std.Json, Eq)
+pub struct Voice {
+    pub id: str
+    pub name: str
+    pub about: str = ""
+    /// The address of a free recording of the voice.
+    pub sample: str = ""
+}
+
+/// The voice in the factory settings.
+pub fn first_voice() -> Voice { Voice { id: "6WwXjDDEMyNmFG95zycZ", name: "Eldrin" } }
+
+/// Many names hold a description too: "Sarah - Mature, Confident" or "Aeon | Calm".
+pub fn split_name(name: str) -> (str, str) {
+    let first = name.len()
+    let size: u64 = 0
+    for mark in [" - ", " – ", " — ", " | "] {
+        let at = std.text.find(name, mark) ?? continue
+        if at < first {
+            first = at
+            size = mark.len()
+        }
+    }
+    let short = name[0..first].trim()
+    if size == 0 || short.is_empty() { return (name.clone(), "") }
+    (short, name[first + size..name.len()].trim())
+}
+
+fn trouble(message: str) -> s4ts.core.Trouble { s4ts.core.Trouble { message: message.clone() } }
+
+/// The text in a JSON object, or a blank one.
+fn said(from: std.json.Value, name: str) -> str {
+    let found = from.get_view(name) ?? return ""
+    found.as_str() ?? ""
+}
+
+fn is_mp3(audio: Vec<u8>) -> bool {
+    // An ID3 tag, or the mark of a frame with MPEG layer III.
+    starts(audio, 0, "ID3") || (audio.len() > 1 && audio[0] == 0xFF && (audio[1] & 0xE6) == 0xE2)
+}
+
+fn is_wav(audio: Vec<u8>) -> bool { starts(audio, 0, "RIFF") && starts(audio, 8, "WAVE") }
+
+priv fn starts(audio: Vec<u8>, at: u64, mark: str) -> bool {
+    if audio.len() < at + mark.len() { return false }
+    for i in 0..mark.len() {
+        if audio[at + i] != mark.byte(i) { return false }
+    }
+    true
+}
+
+/// Whether a key can be sent. An error about an odd character could otherwise quote the key.
+fn is_key(key: str) -> bool {
+    for i in 0..key.len() {
+        if key.byte(i) < 0x21 || key.byte(i) > 0x7E { return false }
+    }
+    !key.is_empty() && key.len() <= 256
+}

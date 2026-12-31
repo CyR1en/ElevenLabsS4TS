@@ -1,0 +1,111 @@
+/// What the tests of the window share.
+namespace s4ts.window
+
+layer Stand = { std.sys.MemFs, std.sys.Clock.Test, s4ts.system.Native, s4ts.trial.Palm, s4ts.trial.Vault, Even }
+
+/// Someone who has used S4TS: ElevenLabs hears and speaks, and nothing is pasted.
+fn known() -> s4ts.core.Settings {
+    s4ts.core.Settings { recognizer: "elevenlabs", activation: "toggle", delivery: "none", voice_id: "voice-of-ada-0001", voice_name: "Ada - Calm" }
+}
+
+/// The app as it starts, before the key store has answered.
+fn opened(settings: s4ts.core.Settings) -> App needs { Reach, std.sys.Clock.TestControl } {
+    let shop = s4ts.work.Shop { places: .{ root: "/root", models: "/models", library: "/library" }, around: .{ folders: [], variables: [], temporary: "/tmp" } }
+    std.sys.Clock.Test.advance(std.time.seconds(1000))
+    let a = App.new(shop, settings, .{})
+    a.start("")
+    a
+}
+
+fn stored(value: str) -> s4ts.store.Key { .{ value: value.clone(), kept: if value.is_empty() { .Nowhere } else { .System } } }
+
+/// The app with this ElevenLabs key in the system's store.
+fn ready(settings: s4ts.core.Settings, key: str) -> App needs { Reach, std.sys.Clock.TestControl } {
+    let a = opened(settings)
+    a.hear(.Keys { elevenlabs: stored(key), sixtydb: .{} })
+    a
+}
+
+fn voice(id: str, name: str) -> s4ts.voice.Voice { .{ id: id.clone(), name: name.clone(), about: "", sample: "https://example.com/$id" } }
+
+/// The jobs since the last call.
+fn asked(mut a: App) -> str {
+    let names: Vec<str> = []
+    for job in a.control.microphone_jobs { names.push(job_name(job)) }
+    for job in a.control.jobs { names.push(job_name(job)) }
+    a.control.microphone_jobs = []
+    a.control.jobs = []
+    std.text.join(names, ", ")
+}
+
+priv fn job_name(job: s4ts.work.Job) -> str {
+    match job {
+        .Listen { .. } => "listen"
+        .Hear { .. } => "hear"
+        .Deafen => "deafen"
+        .Recognize { .. } => "recognize"
+        .Synthesize { text, .. } => "synthesize $text"
+        .Play { .. } => "play"
+        .Read { path, .. } => "read $path"
+        .Voices { ticket, key, .. } => "voices $ticket $key"
+        .Sample { ticket, address, audio, .. } => "sample $ticket $address ${audio.len()}"
+        .Devices { ticket } => "devices $ticket"
+        .FetchModel { model, .. } => "fetch $model"
+        .WarmModel { .. } => "warm"
+        .ReadKeys { .. } => "keys"
+        .MakeCable => "make cable"
+        .KeepCable { .. } => "keep cable"
+    }
+}
+
+/// What the window was asked for since the last call.
+fn wishes(mut a: App) -> str {
+    let names: Vec<str> = []
+    for w in a.wishes {
+        match w {
+            .Focus { field } => names.push(if field is .Some(f) { "focus ${field_name(f)}" } else { "no focus" })
+            .Raise => names.push("raise")
+            .Hide => names.push("hide")
+            .Leave => names.push("leave")
+            .Drag => names.push("drag")
+            .Paste { .. } => names.push("paste")
+            .Browse { old_settings } => names.push(if old_settings { "browse old" } else { "browse" })
+            .SaveAs { suffix, .. } => names.push("save $suffix")
+            .Visit { url } => names.push("visit $url")
+            .Bind { chord } => names.push(if chord is .Some(_) { "bind" } else { "unbind" })
+            .WatchKeys { on } => names.push("watch $on")
+            .Allow { .. } => names.push("allow")
+            .Note { title, .. } => names.push("note $title")
+            _ => {}  // Scrolling is of no interest here.
+        }
+    }
+    a.wishes = []
+    std.text.join(names, ", ")
+}
+
+fn field_name(f: Field) -> str {
+    match f {
+        .Lines => "lines"
+        .Past => "past"
+        .Search => "search"
+        .Connect => "connect"
+        .Sixty => "sixty"
+        .ElevenKey => "eleven key"
+        .SixtyKey => "sixty key"
+        .Bind => "bind"
+        _ => "other"
+    }
+}
+
+fn sound() -> Vec<u8> { s4ts.trial.mp3() }
+
+/// The history list in one line, where a dash is a day.
+fn listed_past(a: App) -> str {
+    let out: Vec<str> = []
+    for l in a.past.lines {
+        if !l.day.is_empty() { out.push("-") } else {
+            out.push("${l.text}${if l.original.is_empty() { "" } else { " (${l.original})" }}${if l.sound { "*" } else { "" }}${if l.note.is_empty() { "" } else { " <${l.note}>" }}")
+        }
+    }
+    std.text.join(out, " | ")
+}

@@ -1,0 +1,41 @@
+namespace s4ts.store
+
+@derive(Copy, Eq)
+pub enum Service { ElevenLabs, SixtyDb }
+
+/// Its name in the settings, and in the system's store for keys.
+pub fn Service.id(s: Service) -> str { if s is .ElevenLabs { "elevenlabs" } else { "sixtydb" } }
+pub fn Service.title(s: Service) -> str { if s is .ElevenLabs { "ElevenLabs" } else { "60dB" } }
+pub fn Service.variable(s: Service) -> str { if s is .ElevenLabs { "ELEVENLABS_API_KEY" } else { "SIXTYDB_API_KEY" } }
+
+@derive(Copy, Eq)
+pub enum KeptIn { Nowhere, Environment, System, Memory }
+
+/// An API key. It is never written to a file.
+pub struct Key {
+    pub value: str = ""
+    pub kept: KeptIn = .Nowhere
+}
+
+/// The key in the environment, which comes before any other. Blank without one.
+pub fn environment_key(service: Service) -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var(service.variable()) ?? return ""
+    value.trim()
+}
+
+/// This can wait for the user, whom the system may ask first. `environment` is the key from there.
+pub fn read_key(service: Service, environment: str) -> Key needs { s4ts.system.Keys } {
+    if !environment.is_empty() { return Key { value: environment.clone(), kept: .Environment } }
+    let value = s4ts.system.Keys.read(service.id()).trim()
+    if value.is_empty() { Key {} } else { Key { value, kept: .System } }
+}
+
+/// Keep a key, or remove it if the new one is blank. Returns the one to use from now on, and whether
+/// the system's store did what it was asked.
+pub fn write_key(service: Service, value: str, environment: str) -> (Key, bool) needs { s4ts.system.Keys } {
+    let value = value.trim()
+    let done = s4ts.system.Keys.write(service.id(), value)
+    if !environment.is_empty() { return (Key { value: environment.clone(), kept: .Environment }, done) }
+    if value.is_empty() { return (Key {}, done) }
+    (Key { value, kept: if done { .System } else { .Memory } }, done)
+}

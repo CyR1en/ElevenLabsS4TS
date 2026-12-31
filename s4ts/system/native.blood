@@ -1,0 +1,74 @@
+/// What S4TS asks of the computer, as the C functions in `native/` do it for each system.
+namespace s4ts.system
+
+/// For any thread.
+pub shareable extern service Native {
+    fn bytes_size(bytes: u64) -> u64 = "s4ts_bytes_size"
+    fn bytes_take(bytes: u64, mut out: [u8]) = "s4ts_bytes_take"
+    fn flag_new() -> u64 = "s4ts_flag_new"
+    fn flag_set(flag: u64) = "s4ts_flag_set"
+    fn flag_is_set(flag: u64) -> bool = "s4ts_flag_is_set"
+    fn flag_reported(flag: u64) -> f32 = "s4ts_flag_reported"
+    fn wake() = "s4ts_wake"
+    fn sound_devices(input: bool) -> u64 = "s4ts_sound_devices"
+    fn sound_play(audio: [u8], device: [u8], volume: f32, flag: u64) -> i32 = "s4ts_sound_play"
+    fn microphone_allowed() -> bool = "s4ts_microphone_allowed"
+    fn microphone_open(device: [u8]) -> i32 = "s4ts_microphone_open"
+    fn microphone_level() -> f32 = "s4ts_microphone_level"
+    fn microphone_close(keep: bool, mut recording: u64) -> i32 = "s4ts_microphone_close"
+    fn whisper_open(folder: [u8], model: [u8], gpu: bool) -> i32 = "s4ts_whisper_open"
+    fn whisper_listen(audio: [u8], language: [u8], hints: [u8], flag: u64, mut text: u64) -> i32 = "s4ts_whisper_listen"
+    fn web(url: [u8], headers: [u8], body: [u8], follow: bool, quiet: u32, total: u32, most: u64, flag: u64, mut status: u32, mut reply: u64) -> i32 = "s4ts_web"
+    fn web_save(url: [u8], path: [u8], size: u64, flag: u64, mut status: u32) -> i32 = "s4ts_web_save"
+    fn key_read(name: [u8]) -> u64 = "s4ts_key_read"
+    fn key_write(name: [u8], value: [u8]) -> bool = "s4ts_key_write"
+    fn moment(seconds: i64, date: bool) -> u64 = "s4ts_moment"
+    fn days_ago(seconds: i64) -> i64 = "s4ts_days_ago"
+    fn program() -> u64 = "s4ts_program"
+    fn leave(code: i32) = "s4ts_leave"
+}
+
+/// Only for the window's own thread.
+pub extern service Desk {
+    fn wake_window(host: u64) = "s4ts_wake_window"
+    fn next_event() -> u64 = "s4ts_next_event"
+    fn instance_start(folder: [u8]) -> i32 = "s4ts_instance_start"
+    fn instance_end() = "s4ts_instance_end"
+    fn shortcut_start(key: [u8], modifiers: u32) -> i32 = "s4ts_shortcut_start"
+    fn shortcut_stop() = "s4ts_shortcut_stop"
+    fn keys_watch(on: bool) -> bool = "s4ts_keys_watch"
+    fn allow_shortcut() -> bool = "s4ts_allow_shortcut"
+    fn allow_paste() -> bool = "s4ts_allow_paste"
+    fn modifiers_down() -> bool = "s4ts_modifiers_down"
+    fn quit_pressed() -> bool = "s4ts_quit_pressed"
+    fn target_remember() -> bool = "s4ts_target_remember"
+    fn paste(text: [u8]) -> i32 = "s4ts_paste"
+    fn clipboard_write(text: [u8]) -> bool = "s4ts_clipboard_write"
+    fn clipboard_restore() = "s4ts_clipboard_restore"
+    fn window_dress(host: u64, clear: bool, dark: bool) -> bool = "s4ts_window_dress"
+    fn window_drag(host: u64) = "s4ts_window_drag"
+    fn window_show(host: u64) = "s4ts_window_show"
+    fn window_place(host: u64, mut out: [i32]) -> i32 = "s4ts_window_place"
+    fn window_move(host: u64, left: i32, top: i32, width: i32, height: i32, zoomed: bool) = "s4ts_window_move"
+    fn window_quiet(host: u64) -> i64 = "s4ts_window_quiet"
+    fn displays(mut out: [i32]) -> u64 = "s4ts_displays"
+    fn look() -> u32 = "s4ts_look"
+    fn look_watch() = "s4ts_look_watch"
+    fn tray_show(pixels: [u8], side: u32) -> bool = "s4ts_tray_show"
+    fn tray_hide() = "s4ts_tray_hide"
+    fn tray_menu(entries: [u8], tip: [u8]) = "s4ts_tray_menu"
+    fn tray_say(title: [u8], text: [u8]) -> bool = "s4ts_tray_say"
+    fn alert(title: [u8], text: [u8]) = "s4ts_alert"
+    fn choose_file(title: [u8], name: [u8], kinds: [u8]) -> bool = "s4ts_choose_file"
+    fn chosen_file() -> u64 = "s4ts_chosen_file"
+    fn open_url(url: [u8]) -> bool = "s4ts_open_url"
+}
+
+/// Fetch what a C function left for us.
+pub fn take(bytes: u64) -> Vec<u8> needs { Native } {
+    let out = Vec.filled<u8>(Native.bytes_size(bytes), 0)
+    Native.bytes_take(bytes, mut out)
+    out
+}
+
+pub fn take_text(bytes: u64) -> str needs { Native } { std.text.from_utf8_lossy(take(bytes)) }

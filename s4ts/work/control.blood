@@ -1,0 +1,377 @@
+namespace s4ts.work
+
+/// What the user asks for.
+pub enum Ask {
+    Press { origin: s4ts.core.Origin }
+    Release { origin: s4ts.core.Origin }
+    /// Start, or stop if it is recording.
+    Toggle { origin: s4ts.core.Origin }
+    Stop
+    Cancel
+    /// Recognize a file.
+    Open { path: str }
+    Speak { text: str }
+    /// Play a line of history again.
+    Replay { clip: Vec<u8> }
+}
+
+/// What the window has to show.
+pub enum News {
+    /// The next step, or the end. `clip` is the sound of the line that ended, if it had one.
+    Step { command: s4ts.core.Command, clip: Vec<u8> }
+    /// The microphone listens from now on.
+    Listening
+    /// A press came too early. From where?
+    Refused { origin: s4ts.core.Origin }
+}
+
+/// Text on its way to another app.
+struct Delivery { job: u64, text: str, paste: bool, until: u64 }
+
+/// A Whisper model on its way to this computer.
+struct Fetching { model: str, flag: s4ts.system.Flag }
+
+/// The longest recording, in nanoseconds.
+pub const LONGEST: u64 = 120000000000
+/// How long to wait until the user lets go of the shortcut.
+const LET_GO: u64 = 1000000000
+/// How long an app gets to read the clipboard.
+const LOAN: u64 = 1000000000
+
+/// One job at a time, from the first press to the last sound. It never waits: it hands out jobs, and
+/// is told what came of them. It belongs to the window's thread.
+pub struct Control {
+    pub shop: Shop
+    pub session: s4ts.core.Session
+    pub keys: KeyRing = KeyRing {}
+    /// For the microphone's own thread, and for any other.
+    pub microphone_jobs: Vec<Job> = []
+    pub jobs: Vec<Job> = []
+    pub news: Vec<News> = []
+    /// A recording that still has to be recognized.
+    pub unheard: Vec<u8> = []
+    /// Whether that recording is from before the latest job.
+    pub older: bool = false
+    priv flag: s4ts.system.Flag = s4ts.system.NEVER
+    /// The settings of this job, which can't change until it ends.
+    priv path: str = ""
+    priv audio: Vec<u8> = []
+    /// The recording from before, in case this job is cancelled.
+    priv earlier: Vec<u8> = []
+    priv again: bool = false
+    priv next_hold: bool = false
+    priv missed: bool = false
+    /// Whether the microphone is open, or about to be.
+    priv recording: bool = false
+    /// When to stop recording, or zero.
+    priv limit: u64 = 0
+    priv delivery: Option<Delivery> = .None
+    priv give_back: u64 = 0
+    /// The Whisper model whose download this job waits for.
+    priv awaited: str = ""
+    priv fetching: Vec<Fetching> = []
+    priv closed: bool = false
+}
+
+pub fn Control.new(shop: Shop, settings: s4ts.core.Settings, history: s4ts.core.History) -> Control {
+    Control { shop: shop.clone(), session: s4ts.core.Session.new(settings, history) }
+}
+
+pub fn Control.busy(c: Control) -> bool { !(c.session.phase is .Idle) }
+
+/// The loudness of the voice while it plays, from 0 to 1.
+pub fn Control.loudness(c: Control) -> f32 needs { s4ts.system.Native } {
+    if c.session.phase is .Playing | .Replaying { c.flag.reported() } else { 0.0 }
+}
+
+/// When to call `tick` next, or zero.
+pub fn Control.next_tick(c: Control) -> u64 needs { std.sys.Clock } {
+    let next = c.limit
+    if c.give_back > 0 && (next == 0 || c.give_back < next) { next = c.give_back }
+    if c.delivery is .Some(_) { next = std.sys.Clock.now() + 20000000 }
+    next
+}
+
+/// Whether Hex or a key is there for a job.
+priv fn Control.access(c: Control, listens: bool) -> s4ts.core.Access needs { std.sys.Fs } {
+    s4ts.core.Access {
+        elevenlabs: !c.keys.elevenlabs.is_empty()
+        sixtydb: !c.keys.sixtydb.is_empty()
+        hex: listens && c.session.settings.recognizer == "hex" && !c.shop.around.hex().is_empty()
+    }
+}
+
+/// Recognize the last recording with the settings of now.
+pub fn Control.try_again(mut c: Control) needs { s4ts.system.Native, s4ts.system.Hands, std.sys.Clock, std.sys.Fs } {
+    if c.unheard.is_empty() || c.busy() { return }
+    c.again = true
+    c.ask(.Open { path: "" })
+}
+
+pub fn Control.ask(mut c: Control, a: Ask) needs { s4ts.system.Native, s4ts.system.Hands, std.sys.Clock, std.sys.Fs } {
+    if c.closed { return }
+    let busy = c.busy()
+    match a {
+        .Cancel => {
+            c.next_hold = false
+            c.missed = false
+        }
+        .Release { origin: .Shortcut } => c.next_hold = false
+        .Press { origin } => {
+            if origin is .Shortcut && c.session.phase is .Closing && c.session.settings.activation == "hold" {
+                // A quick tap can still be closing when the next real hold begins.
+                c.next_hold = true
+                c.missed = true
+                return
+            }
+            if busy && !(c.session.phase is .Recording) {
+                c.news.push(.Refused { origin })
+                return
+            }
+        }
+        .Toggle { origin } => {
+            if busy && !(c.session.phase is .Recording) {
+                c.news.push(.Refused { origin })
+                return
+            }
+        }
+        _ => {}
+    }
+    let starts = !busy && !(a is .Release { .. } | .Stop | .Cancel)
+    let access = s4ts.core.Access {}
+    if starts {
+        c.flag = s4ts.system.Flag.new()
+        c.path = ""
+        c.audio = []
+        // Typed instead. The others replace it once they have sound.
+        if a is .Speak { .. } { c.unheard = [] }
+        c.older = !c.unheard.is_empty() && !c.again
+        c.earlier = if c.older { c.unheard.clone() } else { [] }
+        access = c.access(!(a is .Speak { .. } | .Replay { .. }))
+    }
+    let event: s4ts.core.Event = match a {
+        .Press { origin } => .Press { origin }
+        .Release { origin } => .Release { origin }
+        .Toggle { origin } => .Toggle { origin }
+        .Stop => .Stop
+        .Cancel => .Cancel
+        .Open { path } => {
+            if starts { c.path = path.clone() }
+            .File
+        }
+        .Speak { text } => .Speak { text: text.clone() }
+        .Replay { clip } => {
+            if starts { c.audio = clip.clone() }
+            .Replay { sound: !clip.is_empty() }
+        }
+    }
+    if starts && c.session.settings.delivery == "paste" && (a is .Press { origin: .Shortcut } || a is .Toggle { origin: .Shortcut }) {
+        let _ = s4ts.system.Hands.remember()
+    }
+    c.pass(event, access)
+}
+
+/// Seconds since the Unix epoch.
+pub fn seconds(t: std.time.Timestamp) -> u64 { if t.ns > 0 { (t.ns / 1000000000).to_u64() } else { 0 } }
+
+/// Give the session an event, and do what it says.
+priv fn Control.pass(mut c: Control, event: s4ts.core.Event, access: s4ts.core.Access) needs { s4ts.system.Native, s4ts.system.Hands, std.sys.Clock, std.sys.Fs } {
+    let before = c.session.phase
+    let command = c.session.send(event, access, seconds(std.sys.Clock.wall()))
+    let action = command.action
+    if action is .Ignore { return }
+    if !command.original.is_empty() {
+        c.unheard = []
+    } else if action is .Cancelled && before is .Recognizing && !c.again {
+        c.unheard = c.earlier.clone()  // As if this one had never been made.
+        c.older = !c.unheard.is_empty()
+    }
+    if action.ends() {
+        let retry = c.next_hold && action is .Failed && before is .Closing
+        let clip = c.audio.clone()
+        c.reset()
+        c.news.push(.Step { command, clip })
+        if retry { c.ask(.Press { origin: .Shortcut }) }
+        return
+    }
+    let missed = action is .Transcribe && c.missed
+    let text = command.text.clone()
+    c.news.push(.Step { command, clip: [] })
+    if missed {
+        c.next_hold = false
+        c.missed = false
+        c.news.push(.Refused { origin: .Shortcut })
+    }
+    let job = c.session.job
+    let settings = c.session.settings.clone()
+    match action {
+        .Record => {
+            c.recording = true
+            c.microphone_jobs.push(.Listen { job, device: settings.input_id, flag: c.flag })
+        }
+        .Capture => {
+            c.limit = 0
+            c.microphone_jobs.push(.Hear { job, flag: c.flag })
+        }
+        .Transcribe => {
+            if c.path.is_empty() { c.recognize() } else { c.jobs.push(.Read { job, path: c.path.clone(), flag: c.flag }) }
+        }
+        .Synthesize => c.jobs.push(.Synthesize { job, text, settings, keys: c.keys.clone(), flag: c.flag })
+        .Play => c.jobs.push(.Play { job, audio: c.audio.clone(), device: settings.output_id, volume: settings.volume, flag: c.flag })
+        .Copy | .Paste => {
+            c.delivery = .Some(.{ job, text, paste: action is .Paste, until: std.sys.Clock.now() + LET_GO })
+            c.deliver()
+        }
+        _ => {}
+    }
+}
+
+/// Send the recording to be recognized. Whisper needs its model first.
+priv fn Control.recognize(mut c: Control) needs { s4ts.system.Native, std.sys.Fs } {
+    let model = c.session.settings.whisper_model.clone()
+    if c.session.settings.recognizer == "whisper" && !s4ts.ears.model(model).is_here(c.shop.places.models) {
+        c.awaited = model.clone()
+        c.fetch(model)
+        return
+    }
+    c.awaited = ""
+    c.jobs.push(.Recognize { job: c.session.job, audio: c.unheard.clone(), settings: c.session.settings.clone(), keys: c.keys.clone(), flag: c.flag })
+}
+
+/// Bring a Whisper model to this computer, unless it is on its way. It goes on after a cancel.
+pub fn Control.fetch(mut c: Control, model: str) needs { s4ts.system.Native } {
+    if c.fetched(model) is .Some(_) { return }
+    let flag = s4ts.system.Flag.new()
+    c.fetching.push(.{ model: model.clone(), flag })
+    c.jobs.push(.FetchModel { model: model.clone(), flag })
+}
+
+/// How much of a model has arrived, from 0 to 1, if it is on its way.
+pub fn Control.fetched(c: Control, model: str) -> Option<f32> needs { s4ts.system.Native } {
+    for f in c.fetching { if f.model == model { return .Some(f.flag.reported()) } }
+    .None
+}
+
+/// A model is here now, or can't be had.
+priv fn Control.model_here(mut c: Control, model: str, problem: str) needs { s4ts.system.Native, s4ts.system.Hands, std.sys.Clock, std.sys.Fs } {
+    c.fetching.retain { f => f.model != model }
+    if c.awaited != model || !(c.session.phase is .Recognizing) { return }
+    if problem.is_empty() { c.recognize() } else { c.pass(.Failed { job: c.session.job, reason: problem.clone() }, .{}) }
+}
+
+priv fn Control.reset(mut c: Control) needs { s4ts.system.Native } {
+    c.flag.stop()
+    if c.recording { c.microphone_jobs.push(.Deafen) }
+    c.recording = false
+    c.limit = 0
+    c.path = ""
+    c.audio = []
+    c.awaited = ""
+    c.delivery = .None
+    c.next_hold = false
+    c.missed = false
+    c.again = false
+}
+
+/// Do what is due.
+pub fn Control.tick(mut c: Control) needs { s4ts.system.Native, s4ts.system.Hands, std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    if c.give_back > 0 && now >= c.give_back {
+        c.give_back = 0
+        s4ts.system.Hands.give_back()
+    }
+    if c.limit > 0 && now >= c.limit {
+        c.limit = 0
+        c.ask(.Stop)
+    }
+    c.deliver()
+}
+
+/// Copy or paste. This never pastes while the keys of the shortcut are still down.
+priv fn Control.deliver(mut c: Control) needs { s4ts.system.Native, s4ts.system.Hands, std.sys.Clock, std.sys.Fs } {
+    let what = c.delivery.clone() ?? return
+    if what.paste && s4ts.system.Hands.holds_modifiers() && std.sys.Clock.now() < what.until { return }
+    c.delivery = .None
+    let problem = ""
+    if what.paste {
+        let result = s4ts.system.Hands.paste(what.text)
+        problem = paste_problem(result)
+        if result is .Done { c.give_back = std.sys.Clock.now() + LOAN }
+    } else if s4ts.system.Hands.copy(what.text) {
+        c.give_back = 0
+    } else {
+        problem = "Could not copy the text. Try again when the clipboard is available."
+    }
+    let event: s4ts.core.Event = if problem.is_empty() { .Delivered { job: what.job } } else { .Failed { job: what.job, reason: problem } }
+    c.pass(event, .{})
+}
+
+priv fn paste_problem(result: s4ts.system.Paste) -> str {
+    let copy = "Copy the text from S4TS and paste it yourself."
+    match result {
+        .Done => ""
+        .NoTarget => "S4TS doesn't know which app to paste into. $copy"
+        .Moved => "The active window changed, so nothing was pasted. $copy"
+        .NotAllowed => PASTE_NOT_ALLOWED
+        .KeysHeld => "Let go of the shortcut keys before pasting. $copy"
+        .ClipboardBusy => "The clipboard is unavailable or changed. $copy"
+        .Failed => "S4TS couldn't paste. $copy"
+        .Unavailable => "Global shortcuts and paste aren't available on this system. The buttons in S4TS still work."
+    }
+}
+
+pub const PASTE_NOT_ALLOWED: str = "macOS is blocking automatic paste. Allow S4TS (or the app you started it from) in System Settings > Privacy & Security > Accessibility. For now: Copy the text from S4TS and paste it yourself."
+
+/// Take what came of a job. False if this has nothing to do with it.
+pub fn Control.hear(mut c: Control, outcome: Outcome) -> bool needs { s4ts.system.Native, s4ts.system.Hands, std.sys.Clock, std.sys.Fs } {
+    let (job, problem) = match outcome {
+        .Listening { job, problem } => (job, problem.clone())
+        .Heard { job, problem, .. } => (job, problem.clone())
+        .Recognized { job, problem, .. } => (job, problem.clone())
+        .Synthesized { job, problem, .. } => (job, problem.clone())
+        .Played { job, problem } => (job, problem.clone())
+        .ModelHere { model, problem } => {
+            c.model_here(model, problem)
+            return true
+        }
+        _ => return false
+    }
+    // Late answers of what was cancelled.
+    if job != c.session.job || !c.busy() || c.flag.stopped() { return true }
+    if !problem.is_empty() {
+        if outcome is .Listening { .. } | .Heard { .. } { c.recording = outcome is .Listening { .. } }
+        c.pass(.Failed { job, reason: problem }, .{})
+        return true
+    }
+    match outcome {
+        .Listening { .. } => {
+            if c.session.phase is .Recording {
+                c.limit = std.sys.Clock.now() + LONGEST
+                c.news.push(.Listening)
+            }
+        }
+        .Heard { audio, .. } => {
+            c.unheard = audio.clone()
+            c.older = false
+            c.recording = false
+            if c.session.phase is .Closing { c.pass(.Captured { job }, .{}) } else { c.recognize() }
+        }
+        .Recognized { text, .. } => c.pass(.Transcribed { job, text: text.clone() }, .{})
+        .Synthesized { audio, .. } => {
+            c.audio = audio.clone()
+            c.pass(.Synthesized { job }, .{})
+        }
+        .Played { .. } => c.pass(.Played { job }, .{})
+        _ => {}
+    }
+    true
+}
+
+/// End everything. The microphone still has to close.
+pub fn Control.close(mut c: Control) needs { s4ts.system.Native, s4ts.system.Hands } {
+    if c.closed { return }
+    c.closed = true
+    c.reset()
+    if c.give_back > 0 { s4ts.system.Hands.give_back() }
+    for f in c.fetching { f.flag.stop() }
+}

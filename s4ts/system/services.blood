@@ -1,0 +1,208 @@
+/// What S4TS asks of the computer, in Blood's terms. Tests put stand-ins in their place.
+namespace s4ts.system
+
+/// Stops work that goes on on another thread, which reports meanwhile how far it is.
+@derive(Copy, Eq)
+pub struct Flag { priv id: u64 = 0 }
+
+/// One that nobody can set.
+pub const NEVER: Flag = Flag {}
+
+pub fn Flag.new() -> Flag needs { Native } { Flag { id: Native.flag_new() } }
+pub fn Flag.stop(f: Flag) needs { Native } { Native.flag_set(f.id) }
+pub fn Flag.stopped(f: Flag) -> bool needs { Native } { Native.flag_is_set(f.id) }
+/// How much of a download there is, or how loud what plays is, from 0 to 1.
+pub fn Flag.reported(f: Flag) -> f32 needs { Native } { Native.flag_reported(f.id) }
+
+// The web
+
+pub struct Request {
+    pub url: str
+    /// One "Name: value" each.
+    pub headers: Vec<str> = []
+    /// What to send. Without it, the request only asks.
+    pub body: Vec<u8> = []
+    /// Whether to go where the server points. That would hand a key to another host.
+    pub follow: bool = false
+    /// How long the server may say nothing, and how long everything may take, in seconds.
+    pub quiet: u32 = 30
+    pub total: u32 = 180
+    /// The largest answer to accept, in bytes.
+    pub most: u64
+}
+
+pub struct Answer {
+    pub status: u32
+    pub body: Vec<u8> = []
+}
+
+@derive(Copy, Eq)
+pub enum NoAnswer { Offline, TimedOut, Lost, TooBig, Stopped, NotWritten }
+
+pub shareable service Web default Web.Live {
+    fn ask(request: Request, flag: Flag) -> Answer fails { NoAnswer }
+    /// Save what is at an address to a file, going on where an earlier try ended. Gives the status.
+    fn save(url: str, path: str, size: u64, flag: Flag) -> u32 fails { NoAnswer }
+}
+
+priv fn no_answer(code: i32) -> NoAnswer {
+    match code {
+        1 => .Offline
+        2 => .TimedOut
+        4 => .TooBig
+        5 => .Stopped
+        6 => .NotWritten
+        _ => .Lost
+    }
+}
+
+pub layer Web.Live: Web needs { Native } {
+    fn ask(request: Request, flag: Flag) -> Answer fails { NoAnswer } {
+        let status: u32 = 0
+        let reply: u64 = 0
+        let headers = std.text.join(request.headers, "\n")
+        let code = Native.web(request.url, headers, request.body, request.follow, request.quiet, request.total, request.most, flag.id, mut status, mut reply)
+        if code != 0 { fail no_answer(code) }
+        Answer { status, body: take(reply) }
+    }
+    fn save(url: str, path: str, size: u64, flag: Flag) -> u32 fails { NoAnswer } {
+        let status: u32 = 0
+        let code = Native.web_save(url, path, size, flag.id, mut status)
+        if code != 0 { fail no_answer(code) }
+        status
+    }
+}
+
+// The system's own store for passwords
+
+pub shareable service Keys default Keys.Live {
+    /// Blank without one.
+    fn read(name: str) -> str
+    /// A blank value removes it. False if the store refuses, or if there is none.
+    fn write(name: str, value: str) -> bool
+}
+
+pub layer Keys.Live: Keys needs { Native } {
+    fn read(name: str) -> str { take_text(Native.key_read(name)) }
+    fn write(name: str, value: str) -> bool { Native.key_write(name, value) }
+}
+
+// Sound
+
+/// What the C functions answer, in their order.
+@derive(Copy, Eq)
+pub enum NoSound {
+    NoService, NoDevice, LostDevice, Busy, NotStarted, NothingHeard, TooShort, Silent, Unreadable, Empty, Stalled, NotRecording, NoMemory
+}
+
+pub struct Found {
+    /// What only this system understands.
+    pub address: str
+    pub name: str
+    pub standard: bool = false
+}
+
+pub struct Devices {
+    /// The sound service that lists them. Blank if there is none.
+    pub service: str = ""
+    pub found: Vec<Found> = []
+}
+
+/// The microphone's functions belong to one thread.
+pub shareable service Sound default Sound.Live {
+    fn devices(input: bool) -> Devices
+    /// Plays a WAV or MP3 file to its end, or until the flag is set.
+    fn play(audio: Vec<u8>, address: str, volume: f32, flag: Flag) fails { NoSound }
+    fn listen(address: str) fails { NoSound }
+    /// How loud the microphone is, from 0 to 1.
+    fn level() -> f32
+    /// Ends the recording and gives it as a WAV file.
+    fn heard() -> Vec<u8> fails { NoSound }
+    /// Ends the recording, if there is one, and forgets it.
+    fn deafen()
+}
+
+priv fn no_sound(code: i32) -> NoSound {
+    match code {
+        1 => .NoService
+        2 => .NoDevice
+        3 => .LostDevice
+        4 => .Busy
+        5 => .NotStarted
+        6 => .NothingHeard
+        7 => .TooShort
+        8 => .Silent
+        9 => .Unreadable
+        10 => .Empty
+        11 => .Stalled
+        12 => .NotRecording
+        _ => .NoMemory
+    }
+}
+
+pub layer Sound.Live: Sound needs { Native } {
+    fn devices(input: bool) -> Devices {
+        let parts = take_text(Native.sound_devices(input)).split("\0")
+        let found: Vec<Found> = []
+        let at: u64 = 1
+        while at + 2 < parts.len() {
+            found.push(.{ standard: parts[at] == "1", address: parts[at + 1].clone(), name: parts[at + 2].clone() })
+            at += 3
+        }
+        Devices { service: parts[0].clone(), found }
+    }
+    fn play(audio: Vec<u8>, address: str, volume: f32, flag: Flag) fails { NoSound } {
+        let code = Native.sound_play(audio, address, volume, flag.id)
+        if code != 0 { fail no_sound(code) }
+    }
+    fn listen(address: str) fails { NoSound } {
+        let code = if Native.microphone_allowed() { Native.microphone_open(address) } else { 5i32 }
+        if code != 0 { fail no_sound(code) }
+    }
+    fn level() -> f32 { Native.microphone_level() }
+    fn heard() -> Vec<u8> fails { NoSound } {
+        let recording: u64 = 0
+        let code = Native.microphone_close(true, mut recording)
+        if code != 0 { fail no_sound(code) }
+        take(recording)
+    }
+    fn deafen() {
+        let recording: u64 = 0
+        let _ = Native.microphone_close(false, mut recording)
+    }
+}
+
+// Whisper
+
+@derive(Copy, Eq)
+pub enum NoWords { NoLibrary, NoModel, NoGpu, Failed, Stopped, Unreadable }
+
+/// One model is open at a time, and one recording waits for the other.
+pub shareable service Whisper default Whisper.Live {
+    fn open(folder: str, model: str, gpu: bool) fails { NoWords }
+    fn listen(audio: Vec<u8>, language: str, hints: str, flag: Flag) -> str fails { NoWords }
+}
+
+priv fn no_words(code: i32) -> NoWords {
+    match code {
+        1 => .NoLibrary
+        2 => .NoModel
+        3 => .NoGpu
+        5 => .Stopped
+        6 => .Unreadable
+        _ => .Failed
+    }
+}
+
+pub layer Whisper.Live: Whisper needs { Native } {
+    fn open(folder: str, model: str, gpu: bool) fails { NoWords } {
+        let code = Native.whisper_open(folder, model, gpu)
+        if code != 0 { fail no_words(code) }
+    }
+    fn listen(audio: Vec<u8>, language: str, hints: str, flag: Flag) -> str fails { NoWords } {
+        let text: u64 = 0
+        let code = Native.whisper_listen(audio, language, hints, flag.id, mut text)
+        if code != 0 { fail no_words(code) }
+        take_text(text)
+    }
+}

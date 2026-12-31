@@ -1,0 +1,121 @@
+namespace s4ts.sound
+
+/// A speaker or a microphone.
+@derive(Eq)
+pub struct Device {
+    /// What the settings keep. It stays the same when devices come and go.
+    pub id: str
+    pub label: str
+    /// What the system calls it while it is connected.
+    pub address: str = ""
+    /// The one that the system uses itself.
+    pub standard: bool = false
+}
+
+fn trouble(message: str) -> s4ts.core.Trouble { s4ts.core.Trouble { message: message.clone() } }
+
+/// The name of a sound service, as S4TS 2 wrote it in the settings.
+priv fn service_name(service: str) -> str { if service == "WASAPI" { "Windows WASAPI" } else { service.clone() } }
+
+/// Devices with the same name also carry their place and their number, so that an ID stops matching
+/// when one is unplugged, rather than moving to its twin.
+fn identify(found: s4ts.system.Devices) -> Vec<Device> {
+    let names: Vec<str> = []
+    for one in found.found { names.push(s4ts.core.flat(one.name)) }
+    let result: Vec<Device> = []
+    for i in 0..names.len() {
+        let total: u64 = 0
+        let place: u64 = 0
+        for k in 0..names.len() {
+            if names[k] == names[i] {
+                total += 1
+                if k <= i { place += 1 }
+            }
+        }
+        let id = "[${std.json.encode(service_name(found.service))}, ${std.json.encode(names[i])}"
+        let label = names[i].clone()
+        if total > 1 {
+            id.push(", $place, $total")
+            label.push(" ($place)")
+        }
+        id.push("]")
+        result.push(.{ id, label, address: found.found[i].address.clone(), standard: found.found[i].standard })
+    }
+    result
+}
+
+/// The name inside an ID, without asking the system.
+pub fn device_name(id: str) -> str {
+    try { std.json.Cursor.new(id).index(1)?.as_str()? } catch { _ => id.clone() }
+}
+
+/// What the system has now. Its own choice is among them, but is only used by that name if the ID is
+/// blank.
+pub fn devices(input: bool) -> Vec<Device> needs { s4ts.system.Sound, std.sys.Process } fails { s4ts.core.Trouble } {
+    let found = s4ts.system.Sound.devices(input)
+    if found.service.is_empty() { fail trouble("The system's audio service is not available.") }
+    if !input && std.os.target() is .Linux { mark_null_sinks(mut found.found) }
+    identify(found)
+}
+
+/// What to tell the user about a device that didn't work.
+priv fn failure(why: s4ts.system.NoSound, input: bool, name: str) -> str {
+    let noun = if input { "microphone" } else { "speaker" }
+    match why {
+        .NoService => "The system's audio service is not available."
+        .NoDevice => "No $noun was found. Connect one and try again."
+        .LostDevice => "The $noun could not be opened${if name.is_empty() { "" } else { ": $name" }}. It may be in use by another app or blocked by the system's privacy settings."
+        .Busy => "A recording is already in progress."
+        .NotStarted if input => "The microphone could not be started. Check that it is connected and that this app may use it."
+        .NotStarted => "The speaker could not be started. Check that it is connected."
+        .NothingHeard => "The microphone sent no audio. Check that it is connected and that this app may use it."
+        .TooShort => "The recording was too short. Hold on a little longer."
+        .Silent => "The recording was silent. Check that the microphone is not muted and that this app may use it."
+        .Unreadable => "The audio could not be read as WAV or MP3."
+        .Empty => "There is no audio to play."
+        .Stalled => "Playback stopped early. Check that the ${if is_cable(name) { "cable" } else { "speaker" }} is still connected."
+        .NotRecording => "No recording is in progress."
+        .NoMemory => "There isn't enough memory for this recording."
+    }
+}
+
+/// The address of a chosen device. A missing one is never replaced by another.
+priv fn address(id: str, input: bool) -> str needs { s4ts.system.Sound, std.sys.Process } fails { s4ts.core.Trouble } {
+    if id.is_empty() { return "" }
+    for one in devices(input)? { if one.id == id { return one.address.clone() } }
+    fail trouble("The selected ${if input { "microphone" } else { "speaker" }} is not available: ${device_name(id)}. Reconnect it or choose another one.")
+}
+
+/// Start to record. Only the microphone's own thread calls this and the next two.
+pub fn listen(id: str) needs { s4ts.system.Sound, std.sys.Process } fails { s4ts.core.Trouble } {
+    let where = address(id, true)?
+    s4ts.system.Sound.listen(where) catch { why => fail trouble(failure(why, true, device_name(id))) }
+}
+
+/// End the recording, as a WAV file.
+pub fn heard() -> Vec<u8> needs { s4ts.system.Sound } fails { s4ts.core.Trouble } {
+    s4ts.system.Sound.heard() catch { why => fail trouble(failure(why, true, "")) }
+}
+
+/// Play a WAV or MP3 file to its end, or until the flag is set.
+pub fn play(audio: Vec<u8>, id: str, volume: f64, flag: s4ts.system.Flag) needs { s4ts.system.Sound, std.sys.Process } fails { s4ts.core.Trouble } {
+    play_at(audio, address(id, false)?, device_name(id), volume, flag)?
+}
+
+priv fn play_at(audio: Vec<u8>, where: str, name: str, volume: f64, flag: s4ts.system.Flag) needs { s4ts.system.Sound } fails { s4ts.core.Trouble } {
+    s4ts.system.Sound.play(audio, where, volume.clamp(0.0, 1.0).to_f32(), flag) catch { why => fail trouble(failure(why, false, name)) }
+}
+
+/// Play what only the user should hear, on the system's own output, and never into a call.
+pub fn play_privately(audio: Vec<u8>, volume: f64, flag: s4ts.system.Flag) needs { s4ts.system.Sound, std.sys.Process } fails { s4ts.core.Trouble } {
+    for one in devices(false)? {
+        if !one.standard { continue }
+        if is_cable(one.label) {
+            fail trouble("A call could hear this sample, because your computer plays sound on ${one.label}. Choose your speakers or headphones in the system's sound settings first.")
+        }
+        // By its address, as the system's choice can change meanwhile.
+        play_at(audio, one.address, one.label, volume, flag)?
+        return
+    }
+    fail trouble(failure(.NoDevice, false, ""))
+}

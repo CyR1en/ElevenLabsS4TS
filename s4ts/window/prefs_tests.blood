@@ -1,0 +1,188 @@
+namespace s4ts.window
+
+priv fn device(id: str, label: str) -> s4ts.sound.Device { .{ id: id.clone(), label: label.clone(), address: "at-$label", standard: false } }
+
+test "one refused field holds back nothing else" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        a.handle(.Settings { section: .Recognition })
+        a.type_in(.Language, "English!")
+        a.type_in(.Vocabulary, "Blood\nS4TS")
+        assert a.settings().vocabulary.is_empty() && a.timers.typed != 0
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        a.tick()
+        // Nobody is interrupted while typing.
+        assert a.settings().vocabulary == ["Blood", "S4TS"] && a.settings().language == "" && a.prefs.told == Refused {}
+        a.handle(.Focused { field: .Language, on: true })
+        a.handle(.Focused { field: .Language, on: false })
+        assert !a.prefs.told.language.is_empty()
+        a.handle(.Settings { section: .Text })
+        assert a.prefs_status() == ("Not saved yet: Language code (Recognition).", true)
+        a.handle(.Show { page: .History })
+        assert a.status() == ("Not everything in Settings is saved. Check Language code (Recognition).", true)
+        // The edit is still there, and can be put right.
+        a.handle(.Settings { section: .Recognition })
+        assert a.fields.language.text == "English!"
+        a.handle(.Clear { field: .Language })
+        a.type_in(.Language, "en")
+        a.handle(.Show { page: .History })
+        assert a.settings().language == "en" && a.prefs.refused == Refused {}
+    }
+}
+
+test "settings are read back as they were saved" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        a.handle(.Settings { section: .Voice })
+        a.handle(.Slide { amount: .Speed, value: 1.15 })
+        assert a.settings().speed == 1.0
+        a.handle(.Slid)
+        a.handle(.Turn { what: .Overlay, on: false })
+        a.handle(.Set { choice: .Activation, value: "hold" })
+        let back = s4ts.store.load_settings("/root").settings
+        assert back == a.settings() && back.speed == 1.15 && !back.overlay && back.activation == "hold"
+    }
+}
+
+test "a stored key is only removed by its button" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        a.handle(.Settings { section: .Voice })
+        assert a.fields.eleven_key.text == "key"
+        a.handle(.Focused { field: .ElevenKey, on: true })
+        a.handle(.Clear { field: .ElevenKey })
+        a.handle(.Focused { field: .ElevenKey, on: false })
+        assert a.control.keys.elevenlabs == "key" && a.fields.eleven_key.text == "key"
+        a.handle(.RemoveKey { service: .ElevenLabs })
+        assert a.question is .Some(_) && a.control.keys.elevenlabs == "key"
+        a.handle(.Answer { yes: false })
+        assert a.control.keys.elevenlabs == "key"
+        a.handle(.RemoveKey { service: .ElevenLabs })
+        a.handle(.Answer { yes: true })
+        assert a.control.keys.elevenlabs == "" && a.fields.eleven_key.text == "" && a.voice_title() == NO_VOICE
+        // A store that doesn't work is not called a success.
+        s4ts.trial.Locker.lock(true)
+        a.type_in(.ElevenKey, "new")
+        a.handle(.Key { field: .ElevenKey, key: .Enter, mods: .{} })
+        assert a.control.keys.elevenlabs == "new" && a.kept(.ElevenLabs) is .Memory && a.status().0.starts_with("Your ElevenLabs key works until you quit.")
+    }
+}
+
+test "a key counts once its page is left, even during a job" {
+    provide { Stand } {
+        let a = ready(known(), "old")
+        a.handle(.Settings { section: .Voice })
+        a.handle(.Focused { field: .ElevenKey, on: true })
+        a.handle(.Clear { field: .ElevenKey })
+        a.type_in(.ElevenKey, "ne")
+        a.press_shortcut()
+        a.handle(.Focused { field: .ElevenKey, on: false })
+        assert a.busy() && a.control.keys.elevenlabs == "old"
+        let _ = wishes(mut a)
+        a.cancel()
+        assert wishes(mut a) == "focus eleven key" && a.fields.eleven_key.text == "ne"
+        a.type_in(.ElevenKey, "w")
+        a.handle(.Quit)
+        assert a.control.keys.elevenlabs == "new" && s4ts.trial.Locker.held() == ["new"]
+    }
+}
+
+test "a shorter history asks before it deletes lines" {
+    provide { Stand } {
+        let a = ready(.{ history_days: 1, ..known() }, "key")
+        a.handle(.Set { choice: .HistoryDays, value: "30" })
+        for text in ["One", "Two"] {
+            std.sys.Clock.Test.advance(std.time.seconds(864000))
+            a.say(text, false)
+            let job = a.control.session.job
+            a.hear(.Synthesized { job, audio: sound(), problem: "" })
+            a.hear(.Played { job, problem: "" })
+        }
+        assert a.settings().history_days == 30 && a.question is .None
+        a.handle(.Set { choice: .HistoryDays, value: "7" })
+        assert a.settings().history_days == 30
+        let asked = a.question.clone() ?? return
+        assert asked.action == "Delete 1 line" && asked.text.contains("the last 7 days")
+        a.handle(.Answer { yes: true })
+        assert a.settings().history_days == 7 && a.control.session.history.entries.len() == 1
+        // Lines get old while S4TS runs.
+        std.sys.Clock.Test.advance(std.time.seconds(864000))
+        a.tick()
+        assert a.control.session.history.entries.is_empty() && a.past.lines.is_empty()
+    }
+}
+
+test "the guide for calls leads from step to step" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        a.handle(.Settings { section: .Calls })
+        assert asked(mut a).contains("devices")
+        let speakers = device("[\"Core Audio\", \"Speakers\"]", "Speakers")
+        let cable = device("[\"Core Audio\", \"BlackHole 2ch\"]", "BlackHole 2ch")
+        a.hear(.Devices { ticket: a.prefs.looking, inputs: [], outputs: [speakers.clone()], standard: "", problem: "" })
+        assert a.steps()[0].current && !a.steps()[1].enabled
+        // It looks again by itself while it is open.
+        std.sys.Clock.Test.advance(std.time.seconds(4))
+        a.tick()
+        a.hear(.Devices { ticket: a.prefs.looking, inputs: [], outputs: [speakers.clone(), cable.clone()], standard: "", problem: "" })
+        assert a.steps()[0].title == "BlackHole 2ch is installed" && a.steps()[1].current
+        a.handle(.UseCable)
+        assert a.settings().output_id == cable.id && a.steps()[1].done && a.steps()[2].current
+        assert a.steps()[2].title.contains("BlackHole 2ch as the microphone")
+        a.handle(.Show { page: .History })
+        assert a.status().0.starts_with("Your voice goes to the other app")
+        a.find_devices(true)
+        a.hear(.Devices { ticket: a.prefs.looking, inputs: [], outputs: [speakers.clone()], standard: "", problem: "" })
+        assert a.lost_cable() && a.status().0 == "BlackHole 2ch isn't connected, so nobody can hear you."
+        assert a.offer() is .Some(_)
+        a.handle(.Settings { section: .Calls })
+        a.handle(.MySpeakers)
+        assert a.settings().output_id == "" && a.steps()[2].action == ""
+    }
+}
+
+test "the menu for devices waits for them, for someone who waits" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        a.handle(.Unfold { of: .Devices, from: ui.Id.root() })
+        assert a.menu is .None
+        a.hear(.Devices { ticket: a.prefs.looking, inputs: [device("mic", "Desk mic")], outputs: [device("out", "Speakers")], standard: "", problem: "" })
+        let menu = a.menu.clone() ?? return
+        assert menu.items.len() == 9 && menu.items[1].kind is .Chosen
+        a.handle(.Step { down: true })
+        a.handle(.Step { down: true })
+        a.handle(.Pick)
+        assert a.settings().input_id == "mic" && a.menu is .None
+        a.handle(.Unfold { of: .Devices, from: ui.Id.root() })
+        a.handle(.Show { page: .Voices })
+        a.hear(.Devices { ticket: a.prefs.looking, inputs: [], outputs: [], standard: "", problem: "" })
+        assert a.menu is .None
+    }
+}
+
+test "a model says where it is" {
+    provide { Stand } {
+        let a = ready(.{ recognizer: "whisper", whisper_model: "tiny", ..known() }, "key")
+        let _ = asked(mut a)
+        a.handle(.Settings { section: .Recognition })
+        assert a.whisper_state().state is .Missing
+        a.handle(.Download)
+        assert a.whisper_state().state is .Coming && asked(mut a) == "fetch tiny"
+        a.hear(.ModelHere { model: "tiny", problem: "The connection was lost." })
+        assert a.whisper_state().state is .Failed && a.whisper_state().text == "The connection was lost."
+        a.handle(.Download)
+        assert a.whisper_state().state is .Coming
+    }
+}
+
+test "the settings of S4TS 1 are taken over" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        std.sys.Fs.write("/old.txt", std.bytes.of_str("API_KEY=imported\nT_Mode=1\n")) ?? ()
+        a.import_old("/old.txt")
+        assert a.prefs_status().0 != "" && !a.settings().speak && a.control.keys.elevenlabs == "imported"
+        std.sys.Fs.write("/none.txt", std.bytes.of_str("nothing")) ?? ()
+        a.import_old("/none.txt")
+        assert a.prefs_status().1
+    }
+}

@@ -1,0 +1,114 @@
+/// Speech recognition on this computer. What was said never leaves it. The one thing that comes
+/// from the network is a Whisper model, the first time it is used.
+namespace s4ts.ears
+
+pub struct Model {
+    /// Its name in the settings.
+    pub id: str
+    pub size: u64
+    pub sha256: str
+}
+
+pub fn models() -> Vec<Model> {
+    [
+        Model { id: "tiny", size: 77691713, sha256: "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21" }
+        Model { id: "base", size: 147951465, sha256: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe" }
+        Model { id: "small", size: 487601967, sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b" }
+        Model { id: "medium", size: 1533763059, sha256: "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208" }
+        Model { id: "large-v3", size: 3095033483, sha256: "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2" }
+        Model { id: "turbo", size: 1624555275, sha256: "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69" }
+    ]
+}
+
+/// Falls back to the usual one.
+pub fn model(id: str) -> Model {
+    let all = models()
+    for one in all { if one.id == id { return one.clone() } }
+    all[1].clone()
+}
+
+priv fn Model.file(m: Model) -> str { if m.id == "turbo" { "ggml-large-v3-turbo.bin" } else { "ggml-${m.id}.bin" } }
+
+const SOURCE: str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/"
+
+pub fn Model.path(m: Model, folder: str) -> str { s4ts.store.within(folder, m.file()) }
+
+/// Whether the whole model is on this computer. It only gets its name once it has been checked.
+pub fn Model.is_here(m: Model, folder: str) -> bool needs { std.sys.Fs } {
+    let found = std.sys.Fs.stat(m.path(folder)) ?? return false
+    found.len == m.size
+}
+
+fn trouble(message: str) -> s4ts.core.Trouble { s4ts.core.Trouble { message: message.clone() } }
+
+/// Whether a file is what it should be.
+fn is_whole(path: str, sha256: str) -> bool needs { std.sys.Fs } {
+    let hash = std.crypto.Sha256.new()
+    let part = std.bytes.Bytes.new()
+    let file: std.os.Fd = std.sys.Fs.open(path, .Read) ?? return false
+    defer std.sys.Fs.close_quiet(move file)
+    loop {
+        part.clear()
+        let count = std.sys.Fs.read_some_max(file, mut part, 4194304) ?? return false
+        if count == 0 { break }
+        hash.update(part.view_of())
+    }
+    std.enc.hex_32(hash.finish()) == sha256
+}
+
+/// Get a model, going on where an earlier try ended. The flag reports how much there is.
+pub fn Model.fetch(m: Model, folder: str, flag: s4ts.system.Flag) needs { std.sys.Fs, s4ts.system.Web } fails { s4ts.core.Trouble } {
+    let part = "${m.path(folder)}.part"
+    std.sys.Fs.make_dir_all(folder) catch { e => fail trouble("Could not save the Whisper ${m.id} model: ${s4ts.store.why(e)}.") }
+    let status = try { s4ts.system.Web.save("$SOURCE${m.file()}", part, m.size, flag)? } catch {
+        s4ts.system.NoAnswer.NotWritten => fail trouble("Could not save the Whisper ${m.id} model. Check the free disk space, then try again.")
+        _ => fail trouble("Could not download the Whisper ${m.id} model. Check your internet connection, then try again.")
+    }
+    if status != 200 && status != 206 { fail trouble("Could not download the Whisper ${m.id} model. Try again later.") }
+    if !is_whole(part, m.sha256) {
+        std.sys.Fs.remove(part) ?? ()
+        fail trouble("The Whisper ${m.id} model did not arrive in one piece. Try again.")
+    }
+    std.sys.Fs.rename(part, m.path(folder)) catch { e => fail trouble("Could not save the Whisper ${m.id} model: ${s4ts.store.why(e)}.") }
+}
+
+/// The names of the devices in the settings, for the user.
+pub fn device_title(device: str) -> str {
+    match device {
+        "cuda" => "NVIDIA GPU"
+        "mps" => "Apple GPU"
+        _ => "Processor"
+    }
+}
+
+/// Get a model ready, so that the first words don't wait. `library` is where Whisper itself is.
+pub fn Model.open(m: Model, folder: str, library: str, device: str) needs { s4ts.system.Whisper } fails { s4ts.core.Trouble } {
+    s4ts.system.Whisper.open(library, m.path(folder), device != "cpu") catch { why => fail trouble(match why {
+        .NoLibrary => "A part of S4TS that recognizes speech is missing. Reinstall S4TS, or choose another way to transcribe in Settings."
+        .NoGpu => "Whisper can't use the ${device_title(device)} of this computer. Choose Processor in Settings."
+        _ => "Could not start Whisper ${m.id} on the ${device_title(device)}. There may not be enough memory. Choose a smaller model in Settings."
+    }) }
+}
+
+/// The words that Whisper should expect. It has room for the hints and the text together, so too
+/// many would cut off the text.
+fn hints(vocabulary: Vec<str>) -> str {
+    let text = ""
+    for term in vocabulary {
+        let term = s4ts.core.flat(term)
+        if term.is_empty() { continue }
+        let longer = if text.is_empty() { term } else { "$text, $term" }
+        if std.text.char_count(longer) <= 400 { text = longer }
+    }
+    text
+}
+
+/// The text in a WAV or MP3 recording, with the model that is open.
+pub fn listen(audio: Vec<u8>, language: str, vocabulary: Vec<str>, flag: s4ts.system.Flag) -> str needs { s4ts.system.Whisper } fails { s4ts.core.Trouble } {
+    let text = s4ts.system.Whisper.listen(audio, language.trim(), hints(vocabulary), flag) catch { why => fail trouble(match why {
+        .Unreadable => "The recording is empty or is not WAV or MP3 audio."
+        .Stopped => "Cancelled"
+        _ => "Whisper could not transcribe the recording. Try again."
+    }) }
+    text.trim()
+}

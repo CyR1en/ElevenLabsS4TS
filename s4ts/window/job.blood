@@ -1,0 +1,387 @@
+namespace s4ts.window
+
+const UNFINISHED: str = "The last line isn't finished. Esc cancels it."
+/// How long the words over other apps stay after the end, in milliseconds.
+const LINGERS: u64 = 1700
+
+/// Settle edits and samples before a job, which works from a copy of the settings.
+fn App.quieten(mut a: App) needs { Reach } {
+    a.stop_sample()
+    if !a.busy() { a.apply(false) }
+}
+
+/// Ask for something, and show what comes of it.
+fn App.ask(mut a: App, what: s4ts.work.Ask) needs { Reach } {
+    a.control.ask(what)
+    a.take_news()
+}
+
+fn App.press(mut a: App) needs { Reach } {
+    a.held = true
+    if a.listening() { return a.ask(.Stop) }
+    a.quieten()
+    if a.busy() || !a.guide(false) { a.ask(.Press { origin: .Button }) }
+}
+
+fn App.release(mut a: App) needs { Reach } {
+    if !a.held { return }
+    a.held = false
+    a.ask(.Release { origin: .Button })
+}
+
+/// Start or stop without holding anything, such as from a screen reader.
+fn App.toggle(mut a: App, origin: s4ts.core.Origin) needs { Reach } {
+    if a.question is .Some(_) { return }
+    a.quieten()
+    if !a.busy() && a.guide(false) { return a.wish(.Raise) }
+    a.ask(.Toggle { origin })
+}
+
+fn App.press_shortcut(mut a: App) needs { Reach } {
+    if a.question is .Some(_) { return }
+    a.quieten()
+    if !a.busy() && a.guide(false) { return a.wish(.Raise) }
+    a.ask(.Press { origin: .Shortcut })
+}
+
+fn App.cancel(mut a: App) needs { Reach } { if a.busy() { a.ask(.Cancel) } }
+
+/// Answer a press that came too early. The line in progress always goes on.
+fn App.refuse(mut a: App, origin: s4ts.core.Origin) needs { Reach } {
+    if origin is .Shortcut && a.control.session.settings.overlay { a.over = true }
+    a.explain(UNFINISHED)
+}
+
+/// Say a text. `typed` says that it is the one in the box.
+fn App.say(mut a: App, text: str, typed: bool) needs { Reach } {
+    if text.trim_view().is_empty() { return }
+    if a.busy() { return a.refuse(.Typed) }
+    a.quieten()
+    if a.guide(true) { return }
+    a.sent = if typed { .Some(text.clone()) } else { .None }
+    a.ask(.Speak { text: text.clone() })
+}
+
+fn App.try_again(mut a: App) needs { Reach } {
+    a.quieten()
+    if a.busy() || a.guide(false) { return }
+    a.control.try_again()
+    a.take_news()
+}
+
+/// Choose a recording. The dialog is the window's.
+fn App.open_recording(mut a: App) needs { Reach } {
+    if a.busy() { return }
+    a.quieten()
+    if !a.guide(false) { a.wish(.Browse { old_settings: false }) }
+}
+
+pub fn App.opened(mut a: App, path: str) needs { Reach } { if !path.is_empty() { a.ask(.Open { path: path.clone() }) } }
+
+// Following a job
+
+/// Show what the controller has to tell.
+fn App.take_news(mut a: App) needs { Reach } {
+    while !a.control.news.is_empty() {
+        let news = a.control.news.remove(0) ?? return
+        match news {
+            .Step { command, clip } => if command.action.ends() { a.over_now(command, clip) } else { a.under_way(command) }
+            .Listening => {
+                a.started = std.sys.Clock.now()
+                a.stage("Listening")
+            }
+            .Refused { origin } => a.refuse(origin)
+        }
+    }
+}
+
+/// What happens in a step, with the voice that does it.
+priv fn App.says(a: App, action: s4ts.core.Action) -> str {
+    let sixty = a.heard == "60dB"
+    let (short, _) = s4ts.voice.split_name(a.heard)
+    let voice = if sixty { "Your voice" } else if short.is_empty() { a.heard.clone() } else { short }
+    match action {
+        .Record => "Opening the microphone"
+        .Capture => "Finishing the recording"
+        .Transcribe => "Working out what you said"
+        .Synthesize => if sixty { "Making the voice" } else { "Giving it to $voice" }
+        .Play => "$voice is speaking"
+        .Copy => "Copying the text"
+        .Paste => "Pasting the text"
+        _ => ""
+    }
+}
+
+priv fn mode_of(action: s4ts.core.Action) -> Mode {
+    match action {
+        .Record => .Record
+        .Capture | .Transcribe => .Seek
+        .Synthesize => .Form
+        .Play => .Play
+        _ => .Idle
+    }
+}
+
+/// Say what happens now, here and over other apps.
+priv fn App.stage(mut a: App, text: str) {
+    a.doing = text.clone()
+    if a.over { a.show_over(text, a.wait, false) }
+}
+
+/// Say why it takes a while.
+priv fn App.explain(mut a: App, text: str) {
+    a.wait = text.clone()
+    a.stage(a.doing.clone())
+}
+
+priv fn App.show_over(mut a: App, title: str, hint: str, done: bool) {
+    a.overlay.shown = true
+    a.overlay.title = title.clone()
+    a.overlay.hint = if hint.is_empty() && !done { "Esc to cancel" } else { hint.clone() }
+    a.timers.overlay = 0
+}
+
+/// How long it has been listening, such as "0:07". Blank if it isn't.
+pub fn App.elapsed(a: App) -> str needs { std.sys.Clock } {
+    if !a.listening() || a.started == 0 { return "" }
+    let seconds = (std.sys.Clock.now() - a.started) / 1000000000
+    let rest = seconds % 60
+    "${seconds / 60}:${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+priv fn App.under_way(mut a: App, command: s4ts.core.Command) needs { Reach } {
+    let c = a.settings()
+    if !a.working {
+        a.working = true
+        if a.page is .Voices { a.show(.History) }
+        a.over = c.overlay && (command.origin is .Shortcut | .Tray || !a.shown)
+        a.origin = command.origin
+        a.replaying = command.origin is .Replay
+        if a.replaying {
+            let figure = s4ts.look.figure(a.heard)
+            a.plate.show(figure)
+            a.small.show(figure)
+        } else { a.heard = c.speaker() }
+        a.timers.fade = 0
+        // The fields can't be used until the job is over.
+        a.typing_in = if a.focus == .Some(.Lines) { .None } else { a.focus }
+        a.menu = .None
+    }
+    a.started = 0
+    a.wait = ""
+    a.timers.slow = 0
+    if command.action is .Transcribe {
+        if c.recognizer == "whisper" && !s4ts.ears.model(c.whisper_model).is_here(a.control.shop.places.models) {
+            a.wait = "The first time, Whisper has to download. That can take a few minutes."
+        } else { a.timers.slow = soon(SLOW) }
+    }
+    let says = a.says(command.action)
+    if command.action is .Synthesize | .Copy | .Paste {
+        a.saying(command.text, command.original, if command.spoken.is_empty() { "" } else { a.heard }, says)
+    } else { a.still_saying(says) }
+    a.stage(says)
+    a.plate.turn(mode_of(command.action))
+    a.small.turn(mode_of(command.action))
+}
+
+priv fn App.over_now(mut a: App, command: s4ts.core.Command, clip: Vec<u8>) needs { Reach } {
+    let action = command.action
+    let failed = action is .Failed
+    a.unsaved = ""
+    let said = !command.original.is_empty() || !command.spoken.is_empty()
+    if action is .Done || (failed && !command.text.is_empty() && said) { a.said(clip) }
+    else if failed && !command.original.is_empty() { a.said_unused(command.original) }
+    else { a.unsaid() }
+    // Whatever was typed meanwhile is the next line.
+    if action is .Done && a.sent is .Some(text) && text == a.fields.lines.text { a.fields.lines.replace("") }
+    a.sent = .None
+    a.replaying = false
+    a.working = false
+    a.held = false
+    a.started = 0
+    a.wait = ""
+    a.timers.slow = 0
+    a.refigure()
+    a.plate.turn(.Idle)
+    a.small.turn(.Idle)
+    let c = a.settings()
+    let message = match action {
+        .Cancelled => "Cancelled"
+        .Failed => if command.message.is_empty() { "Something went wrong." } else { command.message.clone() }
+        .Done if !(command.origin is .Typed) && c.delivery != "none" => if command.origin is .Shortcut && c.delivery == "paste" { "Pasted" } else { "Copied" }
+        _ => ""
+    }
+    if failed || a.unsaved.is_empty() { a.tell(message, failed) }  // Otherwise that is already what it says.
+    if failed || a.lost_cable() { a.check_cable() }
+    if a.over {
+        let note = if !failed { if message.is_empty() { "Done" } else { message } }
+            else if !a.control.unheard.is_empty() && !a.control.older { "Not recognized. Open S4TS to try again" }
+            else { "Something went wrong. Open S4TS" }
+        a.show_over(note, "", true)
+        a.timers.overlay = soon(LINGERS)
+        a.over = false
+    }
+    if a.typing_in is .Some(field) {
+        a.typing_in = .None
+        // The shortcut's own field would switch the shortcut off.
+        if a.page is .Settings && field != .Bind { a.wish(.Focus { field: .Some(field) }) }
+    }
+    a.settle()
+}
+
+/// What came of a job.
+pub fn App.hear(mut a: App, move outcome: s4ts.work.Outcome) needs { Reach } {
+    if a.control.hear(outcome) {
+        if outcome is .ModelHere { model, problem } { a.model_came(model, problem) }
+        a.take_news()
+        return
+    }
+    match outcome {
+        .Voices { ticket, voices, problem } => a.voices_came(ticket, voices, problem)
+        .SampleHere { ticket, audio } => a.sample_came(ticket, audio)
+        .SampleOver { ticket, problem } => a.sample_over(ticket, problem)
+        .Devices { ticket, inputs, outputs, problem, .. } => a.devices_came(ticket, inputs, outputs, problem)
+        .ModelWarm { model, device, problem } => a.model_warm(model, device, problem)
+        .Keys { elevenlabs, sixtydb } => a.keys_came(elevenlabs, sixtydb)
+        .CableMade { problem } => a.cable_made(problem)
+        .CableKept => a.check_cable()
+        _ => {}
+    }
+}
+
+// The rest of the window
+
+fn App.show(mut a: App, page: Page) needs { Reach } {
+    if page == a.page { return }
+    let before = a.page
+    a.from_page = before
+    a.page = page
+    if before is .Voices { a.stop_sample() }
+    if before is .Settings { a.close_settings() }
+    if page is .Voices { a.load_voices(true) }
+    if page is .Settings {
+        a.apply(false)
+        a.look_again()
+    }
+    if page is .History && a.past.at_end { a.wish(.Scroll { to: .None }) }
+}
+
+/// Bring the window back.
+fn App.raise(mut a: App) needs { Reach } {
+    a.shown = true
+    a.wish(.Raise)
+    a.look_again()
+}
+
+/// The keys in the environment and in the system's store are here.
+fn App.keys_came(mut a: App, eleven: s4ts.store.Key, sixty: s4ts.store.Key) needs { Reach } {
+    a.keys_read = true
+    a.timers.keys = 0
+    a.set_key(.ElevenLabs, eleven)
+    a.set_key(.SixtyDb, sixty)
+    a.refresh(true)
+    a.begin()
+}
+
+/// At the start, lead to what is missing, unless S4TS has been used before.
+priv fn App.begin(mut a: App) needs { Reach } {
+    let missing = a.missing(false) ?? return
+    if !a.control.session.history.entries.is_empty() || a.failed || !(a.page is .History) || !a.advising { return }
+    a.show(.Voices)
+    if missing.lack is .Key { a.wish(.Focus { field: .Some(if service_of(a.settings()) is .SixtyDb { .Sixty } else { .Connect }) }) }
+}
+
+/// Take a line of history to change it before it is said again.
+fn App.reuse(mut a: App, id: u64) needs { Reach } {
+    let line = a.line_of(id) ?? return
+    let draft = a.fields.lines.trimmed()
+    a.show(.History)
+    a.fields.lines.replace(line.text)
+    a.wish(.Focus { field: .Some(.Lines) })
+    if !draft.is_empty() && draft != line.text.trim() {
+        a.tell("This replaced what you were typing. ${if std.os.target() is .MacOs { "⌘Z" } else { "Ctrl+Z" }} brings it back.", false)
+    }
+}
+
+fn App.copy_text(mut a: App, text: str) needs { Reach } {
+    if text.is_empty() { return }
+    if s4ts.system.Hands.copy(text) { a.tell("Copied", false) } else { a.tell("Could not copy the text. Try again when the clipboard is available.", true) }
+}
+
+/// Close the window. With the tray, S4TS stays.
+fn App.close(mut a: App) needs { Reach } {
+    if !a.tray { return a.leave() }
+    a.stop_sample()
+    // Nobody could see that a hidden window is still listening. Other work finishes.
+    if a.listening() && a.origin is .Button { a.cancel() }
+    a.shown = false
+    a.menu = .None
+    a.question = .None
+    a.prefs.menu = false
+    if a.page is .Settings { a.leave_settings() }
+    a.wish(.Hide)
+    if a.busy() && a.control.session.settings.overlay {
+        a.over = true
+        a.stage(a.doing.clone())
+    }
+    // Say once, ever, that closing the window didn't quit S4TS.
+    if s4ts.store.read_note(a.root(), "tray-explained") is .Some(_) { return }
+    let place = match std.os.target() {
+        .MacOs => "menu bar"
+        .Windows => "notification area"
+        _ => "tray"
+    }
+    let keys = a.shortcut_text()
+    let still = if keys.is_empty() { "" } else { "You can still talk with $keys. " }
+    a.wish(.Note { title: "S4TS is still running", text: "${still}To quit, open the menu of its icon in the $place and choose Quit S4TS." })
+    s4ts.store.write_note(a.root(), "tray-explained", "")
+}
+
+/// End everything. Changes are only saved between jobs.
+fn App.leave(mut a: App) needs { Reach } {
+    if a.quitting { return }
+    a.cancel()
+    a.leave_settings()
+    a.stop_sample()
+    a.quitting = true
+    a.control.close()
+    a.wish(.Bind { chord: .None })
+    a.wish(.Leave)
+}
+
+/// Do what is due. The loop calls this often.
+pub fn App.tick(mut a: App) needs { Reach } {
+    let now = std.sys.Clock.now()
+    a.control.tick()
+    a.take_news()
+    if due(mut a.timers.fade, now) { a.tell("", false) }
+    if due(mut a.timers.slow, now) && a.busy() { a.explain("Still working. A long recording can take a while.") }
+    if due(mut a.timers.typed, now) { a.apply(true) }
+    if due(mut a.timers.look, now) { a.look_again() }
+    if due(mut a.timers.overlay, now) { a.overlay.shown = false }
+    if due(mut a.timers.keys, now) { a.advise() }
+    if due(mut a.timers.tip, now) { a.show_tip() }
+    if due(mut a.timers.expire, now) {
+        a.timers.expire = soon(3600000)
+        a.expire()
+    }
+}
+
+priv fn due(mut timer: u64, now: u64) -> bool {
+    if timer == 0 || now < timer { return false }
+    timer = 0
+    true
+}
+
+/// When `tick` has something to do next, or zero.
+pub fn App.next_tick(a: App) -> u64 needs { std.sys.Clock } {
+    let t = a.timers.clone()
+    let next = a.control.next_tick()
+    for at in [t.fade, t.slow, t.typed, t.look, t.overlay, t.expire, t.keys, t.tip] { if at > 0 && (next == 0 || at < next) { next = at } }
+    if a.listening() && a.started > 0 {
+        // The clock beside the stage.
+        let second = a.started + ((std.sys.Clock.now() - a.started) / 1000000000 + 1) * 1000000000
+        if next == 0 || second < next { next = second }
+    }
+    next
+}

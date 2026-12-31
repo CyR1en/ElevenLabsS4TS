@@ -1,0 +1,96 @@
+namespace s4ts.window
+
+/// The page with everything that was said, and the box to type in.
+fn history_page(mut v: ui.View<Msg>, a: App, art: Art, wide: f32) {
+    let look = art.look
+    let speaks = a.control.session.settings.speak
+    v.col("page", .{ w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        v.col("said", .{ w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            if a.past.any {
+                v.row("bar", .{ w: .Fill, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+                    field(mut v, a, art, .Past, "Search history", "Search what you've said", 1, false)
+                    let from = v.scope_id().child("options")
+                    icon_button(mut v, art, "options", .More, "History options", !a.busy(), .Unfold { of: .Past, from })
+                }
+            }
+            if a.past.lines.is_empty() { nothing_said(mut v, a, art) } else {
+                scrolling(mut v, a, art, "list", a.past.bar) { mut v =>
+                    v.col("lines", .{ w: .Fill, h: .Hug, min_h: a.past.bar.height, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
+                        for i in 0..a.past.lines.len() {
+                            let line = a.past.lines[i].clone()
+                            if !line.day.is_empty() {
+                                v.col_at("day", i, .{ w: .Fill, h: .Hug, pad: ui.Insets { left: 47.0, top: if i == 0 { 6.0 } else { 16.0 }, right: 0.0, bottom: 4.0 } }) { mut v => words(mut v, "words", line.day, 13.0, s4ts.look.TEXT, look.soft) }
+                            } else {
+                                v.row_at("line", line.id, .{ w: .Fill, h: .Hug, gap: 13.0, pad: ui.Insets.xy(0.0, 9.0) }) { mut v => said_line(mut v, a, art, line, wide - 90.0) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if speaks { composer(mut v, a, art) } else {
+            // All that is left of it in Text only, where nothing is said.
+            v.row("only", .{ w: .Fill, h: .Hug, pad: ui.Insets { left: 14.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v => button(mut v, art, "file", "Use a recording…", .Usual, !a.busy(), .Some(.File), .Open) }
+        }
+    }
+}
+
+priv fn nothing_said(mut v: ui.View<Msg>, a: App, art: Art) {
+    let look = art.look
+    let again = a.say_again()
+    let query = !a.fields.past.trimmed().is_empty()
+    v.col("empty", .{ w: .Fill, h: .Fill, justify: .Center, gap: 6.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+        words(mut v, "title", if query { "No matches" } else { "Nothing said yet" }, 20.0, s4ts.look.DISPLAY, look.ink)
+        v.describe_heading()
+        prose(mut v, "hint", if query { "Try fewer or different words." } else { "Each line you say appears here, ready to ${if again.is_empty() { "copy" } else { "play again, copy or change" }}." }, 13.0, s4ts.look.TEXT, look.soft)
+        if !query && !again.is_empty() && !s4ts.sound.is_cable(a.device(false)) { link(mut v, "calls", "Use S4TS in a call or game", 14.0, s4ts.look.MEDIUM, look.ink, .Settings { section: .Calls }) }
+    }
+}
+
+/// One thing you said, who said it for you, and what you can do with it.
+priv fn said_line(mut v: ui.View<Msg>, a: App, art: Art, line: Line, room: f32) {
+    let look = art.look
+    let id = line.id
+    let now = id == 0
+    let figure = if line.voice.is_empty() { s4ts.look.RULED } else { s4ts.look.figure(line.voice) }
+    engraving(mut v, art, "mark", figure, 34)
+    v.col("words", .{ w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+        prose(mut v, "text", line.text, 15.0, s4ts.look.TEXT, look.ink)
+        if !line.original.is_empty() { prose(mut v, "heard", "You said “${line.original}”", 13.0, s4ts.look.TEXT, look.soft) }
+        if line.cut { link(mut v, "whole", "Show all", 14.0, s4ts.look.MEDIUM, look.ink, .Unshorten { id }) }
+        v.row("foot", .{ w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center, gap: 2.0 }) { mut v =>
+            v.row("meta", .{ w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                if now || line.note.is_empty() {
+                    let (name, _) = s4ts.voice.split_name(line.voice)
+                    let who = if !line.note.is_empty() { line.note.clone() } else if line.voice.is_empty() { "Text only" } else { name }
+                    elided(mut v, "who", who, if line.note.is_empty() && !line.clock.is_empty() { ", ${line.clock}" } else { "" }, room - 100.0, 13.0, s4ts.look.TEXT, look.soft)
+                } else {
+                    words(mut v, "note", line.note, 13.0, s4ts.look.TEXT, look.warn)
+                    words(mut v, "clock", line.clock, 13.0, s4ts.look.TEXT, look.soft)
+                }
+            }
+            let again = a.say_again()
+            if (line.sound || !again.is_empty()) && !now { icon_button(mut v, art, "listen", if line.sound { .Play } else { .Voice }, if line.sound { "Play again" } else { "$again. Uses voice credits." }, !a.busy(), .Listen { id }) }
+            icon_button(mut v, art, "copy", .Copy, "Copy", true, .Copy { id })
+            let from = v.scope_id().child("more")
+            icon_button(mut v, art, "more", .More, "More", !a.busy(), .Unfold { of: .Line { id }, from })
+        }
+    }
+}
+
+/// Where anything can be typed for the voice to say.
+priv fn composer(mut v: ui.View<Msg>, a: App, art: Art) {
+    let look = art.look
+    let w = a.fields.lines.clone()
+    let name = a.voice_name()
+    // More could go on out of sight.
+    let hint = if name != NO_VOICE && std.text.char_count(name) <= 14 { "Type something for $name to say" } else { "Type something to say" }
+    let style = v.style(.{ bg: .Some(s4ts.look.ink(look.field)), border_w: 1.0, border: .Some(s4ts.look.ink(if a.focus == .Some(.Lines) { look.focus } else { look.rim })), radius: 12.0 })
+    v.row("composer", .{ w: .Fill, h: .Hug, align: .End, gap: 6.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 9.0, bottom: 0.0 }, style }) { mut v =>
+        v.col("lines", .{ w: .Fill, h: .Hug }) { mut v => entry(mut v, a, art, .Lines, w, "Text to speak", hint, w.height(), true) }
+        v.row("keys", .{ w: .Hug, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 9.0 } }) { mut v =>
+            icon_button(mut v, art, "file", .File, "Use a recording (WAV or MP3)", !a.busy(), .Open)
+            button(mut v, art, "say", "Say it", .Main, !a.busy() && !w.trimmed().is_empty(), .None, .SayIt)
+        }
+    }
+}

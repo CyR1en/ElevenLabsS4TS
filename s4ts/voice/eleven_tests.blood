@@ -1,0 +1,238 @@
+namespace s4ts.voice
+
+const KEY: str = "sk_test"
+const VOICE: str = "6WwXjDDEMyNmFG95zycZ"
+const NEVER: s4ts.system.Flag = s4ts.system.NEVER
+
+struct Take { model: str = "scribe_v3", language: str = "", vocabulary: Vec<str> = [] }
+fn hear(audio: Vec<u8>, take: Take) -> str needs { s4ts.system.Web } fails { s4ts.core.Trouble } {
+    transcribe(KEY, audio, take.model, take.language, take.vocabulary, NEVER)?
+}
+
+struct Line { text: str = "Hello", voice: str = VOICE, model: str = "eleven_flash_v2_5", manner: Manner = Manner { stability: 0.4, similarity: 0.75, speed: 1.1 } }
+fn speak(line: Line) -> Vec<u8> needs { s4ts.system.Web } fails { s4ts.core.Trouble } {
+    synthesize(KEY, line.text, line.voice, line.model, line.manner, NEVER)?
+}
+
+/// Every kind of request in turn, for what they share.
+fn call_any(which: u64) needs { s4ts.system.Web } fails { s4ts.core.Trouble } {
+    if which == 0 { let _ = list_voices(KEY, NEVER)? }
+    if which == 1 { let _ = hear(s4ts.trial.wav(100), Take {})? }
+    if which == 2 { let _ = speak(Line {})? }
+}
+
+fn reason(which: u64) -> str needs { s4ts.system.Web } {
+    try { call_any(which)?; "" } catch { s4ts.core.Trouble { message } => message }
+}
+
+test "a voice list follows its pages" {
+    provide { s4ts.trial.Script([
+        s4ts.trial.say(200, r#"{"voices":[{"voice_id":"a","name":"Sam"},{"voice_id":"b","name":"Sam"}],"has_more":true,"next_page_token":"ne xt"}"#)
+        s4ts.trial.say(200, r#"{"voices":[{"voice_id":"a","name":"Sam"},{"voice_id":"c","name":null},{"voice_id":"d","name":" Two\nLines "}],"has_more":false}"#)
+    ]) } {
+        let voices = list_voices(" $KEY\n", NEVER)?
+        assert voices == [Voice { id: "a", name: "Sam" }, Voice { id: "b", name: "Sam" }, Voice { id: "c", name: "c" }, Voice { id: "d", name: "Two Lines" }]
+        let asked = s4ts.trial.Asked.asked()
+        assert asked[0].url == "https://api.elevenlabs.io/v2/voices?page_size=100&include_total_count=false"
+        assert asked[0].headers == ["xi-api-key: sk_test"]
+        assert asked[1].url.ends_with("&next_page_token=ne%20xt")
+        assert !asked[0].follow
+    }
+}
+
+test "voices are described and can be heard" {
+    let cases: Vec<(str, str)> = [
+        (r#""labels":{"accent":"british","gender":"male"}"#, "British male")
+        (r#""labels":{"gender":"female","descriptive":"well_spoken"},"description":"Long""#, "Female, well spoken")
+        (r#""labels":{},"description":" Warm\n and low ""#, "Warm and low")
+        (r#""labels":{"language":"en"}"#, "")
+        ("\"labels\":{},\"description\":\"${"a".repeat(161)}\"", "A${"a".repeat(158)}…")
+    ]
+    for (details, about) in cases {
+        let reply = "{\"voices\":[{\"voice_id\":\"a\",\"name\":\"Ada - Calm\",\"preview_url\":\"https://s.example/a.mp3\",$details}],\"has_more\":false}"
+        provide { s4ts.trial.Script([s4ts.trial.say(200, reply)]) } {
+            assert list_voices(KEY, NEVER)? == [Voice { id: "a", name: "Ada - Calm", about: about.clone(), sample: "https://s.example/a.mp3" }]
+        }
+    }
+}
+
+test "a name keeps its description apart" {
+    for (name, short, rest) in [
+        ("Sarah - Mature, Confident", "Sarah", "Mature, Confident")
+        ("Aeon | Calm - Deep", "Aeon", "Calm - Deep")
+        ("Ada – Calm", "Ada", "Calm")
+        ("Jean-Luc", "Jean-Luc", "")
+        (" - Odd", " - Odd", "")
+    ] {
+        assert split_name(name) == (short.clone(), rest.clone())
+    }
+}
+
+test "a voice list ends" {
+    for (reply, pages) in [
+        (r#"{"voices":[{"voice_id":"a","name":"A"}],"has_more":true,"next_page_token":"same"}"#, 2u64)
+        (r#"{"voices":[{"voice_id":"a","name":"A"}],"has_more":true}"#, 1u64)
+        (r#"{"voices":[],"has_more":false}"#, 1u64)
+    ] {
+        provide { s4ts.trial.Script([s4ts.trial.say(200, reply)]) } {
+            let _ = list_voices(KEY, NEVER)?
+            assert s4ts.trial.Asked.asked().len() == pages
+        }
+    }
+    let pages: Vec<s4ts.trial.Turn> = []
+    for n in 0..60 { pages.push(s4ts.trial.say(200, "{\"voices\":[{\"voice_id\":\"$n\"}],\"has_more\":true,\"next_page_token\":\"$n\"}")) }
+    provide { s4ts.trial.Script(move pages) } { assert list_voices(KEY, NEVER)?.len() == 50 }
+}
+
+test "a sample is fetched without the key" {
+    provide { s4ts.trial.Script([s4ts.trial.give(s4ts.trial.mp3())]) } {
+        assert sample("https://s.example/a.mp3", NEVER)? == s4ts.trial.mp3()
+        let asked = s4ts.trial.Asked.asked()
+        assert asked[0].headers.is_empty() && asked[0].follow
+        for address in ["", "http://s.example/a.mp3", "file:///etc/passwd"] {
+            assert (try sample(address, NEVER)).is_err()
+        }
+        assert s4ts.trial.Asked.asked().len() == 1
+    }
+    for turn in [s4ts.trial.say(404, ""), s4ts.trial.fall(.Offline)] {
+        provide { s4ts.trial.Script([turn.clone()]) } {
+            let why = try { let _ = sample("https://s.example/a.mp3", NEVER)?; "" } catch { s4ts.core.Trouble { message } => message }
+            assert why == "The sample could not be downloaded. Try again."
+        }
+    }
+}
+
+test "a recording is sent as a form" {
+    provide { s4ts.trial.Script([s4ts.trial.say(200, r#"{"text":" Hello there. "}"#)]) } {
+        assert hear(s4ts.trial.wav(100), model: "scribe_v2", language: " EN ", vocabulary: ["Blood", " Brood  War ", "", "Blood"])? == "Hello there."
+        assert hear(s4ts.trial.mp3(), Take {})? == "Hello there."
+        let asked = s4ts.trial.Asked.asked()
+        assert asked[0].url == "https://api.elevenlabs.io/v1/speech-to-text"
+        let kind = asked[0].headers[0]
+        let mark = kind.strip_prefix("Content-Type: multipart/form-data; boundary=")?
+        let form = std.text.from_utf8_lossy(asked[0].body)
+        assert form.ends_with("\r\n--$mark--\r\n")
+        let expected = ""
+        for (name, value) in [("model_id", "scribe_v2"), ("tag_audio_events", "false"), ("timestamps_granularity", "none"), ("language_code", "en"), ("keyterms", "Blood"), ("keyterms", "Brood War")] {
+            expected.push("--$mark\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n")
+        }
+        expected.push("--$mark\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF")
+        assert form.starts_with(expected)
+        assert form.len() == expected.len() + 96 + mark.len() + 8
+        let second = std.text.from_utf8_lossy(asked[1].body)
+        assert second.contains("filename=\"speech.mp3\"\r\nContent-Type: audio/mpeg")
+        assert !second.contains("language_code") && !second.contains("keyterms")
+    }
+}
+
+test "a bad recording costs nothing" {
+    let many: Vec<str> = []
+    for n in 0..1001 { many.push("$n") }
+    let adts: Vec<u8> = [0xFF, 0xF1, 0, 0]
+    provide { s4ts.trial.Script([s4ts.trial.say(200, r#"{"text":"Hi"}"#)]) } {
+        let good = s4ts.trial.wav(100)
+        assert (try hear([], Take {})).is_err()
+        assert (try hear(std.bytes.of_str("OggS and more"), Take {})).is_err()
+        assert (try hear(adts, Take {})).is_err()
+        assert (try hear(good, model: "scribe_v1")).is_err()
+        assert (try hear(good, language: "english")).is_err()
+        assert (try hear(good, vocabulary: many.clone())).is_err()
+        for term in ["x".repeat(51), "one two three four five six", "[tag]", "back\\slash"] {
+            assert (try hear(good, vocabulary: [term.clone()])).is_err()
+        }
+        assert (try transcribe(" ", good, "scribe_v3", "", [], NEVER)).is_err()
+        assert s4ts.trial.Asked.asked().is_empty()
+        let _ = hear(good, vocabulary: ["x".repeat(50), "one two three four five"])?
+    }
+}
+
+test "a model is only sent the settings that it applies" {
+    for (model, settings) in [
+        ("eleven_flash_v2_5", r#"{"stability":0.4,"similarity_boost":0.75,"speed":1.1}"#)
+        ("eleven_multilingual_v2", r#"{"stability":0.4,"similarity_boost":0.75,"speed":1.1}"#)
+        ("eleven_v3", r#"{"stability":0.5}"#)
+        ("eleven_v4_turbo", r#"{"stability":0.4,"similarity_boost":0.75}"#)
+        ("eleven_v4", r#"{"stability":0.4,"similarity_boost":0.75}"#)
+    ] {
+        provide { s4ts.trial.Script([s4ts.trial.give(s4ts.trial.mp3())]) } {
+            assert speak(text: " Say \"hi\"\n", model: model.clone())? == s4ts.trial.mp3()
+            let asked = s4ts.trial.Asked.asked()
+            assert asked[0].url == "https://api.elevenlabs.io/v1/text-to-speech/$VOICE?output_format=mp3_44100_128"
+            assert std.text.from_utf8_lossy(asked[0].body) == "{\"text\":\"Say \\\"hi\\\"\",\"model_id\":\"$model\",\"voice_settings\":$settings}"
+        }
+    }
+    for (stability, sent) in [(0.0f64, "0"), (0.2, "0"), (0.8, "1"), (1.0, "1")] {
+        provide { s4ts.trial.Script([s4ts.trial.give(s4ts.trial.mp3())]) } {
+            let _ = speak(model: "eleven_v3", manner: Manner { stability })?
+            let body = std.text.from_utf8_lossy(s4ts.trial.Asked.asked()[0].body)
+            assert body.contains("\"stability\":$sent")
+        }
+    }
+}
+
+test "bad text costs nothing" {
+    provide { s4ts.trial.Script([s4ts.trial.give(s4ts.trial.mp3())]) } {
+        assert (try speak(text: " \n")).is_err()
+        assert (try speak(text: "x".repeat(5001))).is_err()
+        assert (try speak(model: "eleven_monolingual_v1")).is_err()
+        for voice in ["", "../user", "a?b=c", "$VOICE\n"] { assert (try speak(voice: voice.clone())).is_err() }
+        for manner in [Manner { stability: 1.01 }, Manner { similarity: -0.1 }, Manner { stability: 0.0 / 0.0 }, Manner { speed: 0.69 }, Manner { speed: 1.21 }] {
+            assert (try speak(manner: manner)).is_err()
+        }
+        for key in ["", " ", "sk\u{e9}", "a\nb", "x".repeat(257)] {
+            assert (try synthesize(key, "Hi", VOICE, "eleven_v4", Manner {}, NEVER)).is_err()
+        }
+        assert s4ts.trial.Asked.asked().is_empty()
+    }
+    for body in ["", "<html>oops</html>", "RIFF0000WAVE"] {
+        provide { s4ts.trial.Script([s4ts.trial.say(200, body)]) } { assert reason(2).contains("unexpected response") }
+    }
+}
+
+test "failures say what to do, and never what was sent" {
+    for (turn, part) in [
+        (s4ts.trial.say(401, r#"{"detail":{"code":"invalid_api_key"}}"#), "rejected the API key")
+        (s4ts.trial.say(401, r#"{"detail":{"status":"quota_exceeded"}}"#), "enough credits")
+        (s4ts.trial.say(401, r#"{"detail":{"status":"detected_unusual_activity"}}"#), "unusual activity. A VPN")
+        (s4ts.trial.say(403, r#"{"detail":{"code":"feature_not_available"}}"#), "does not allow")
+        (s4ts.trial.say(402, "{}"), "enough credits")
+        (s4ts.trial.say(404, r#"{"detail":{"code":"voice_not_found"}}"#), "find that voice")
+        (s4ts.trial.say(400, r#"{"detail":{"code":"unsupported_model"}}"#), "support that model")
+        (s4ts.trial.say(400, r#"{"detail":{"code":"audio_too_short"}}"#), "too short")
+        (s4ts.trial.say(400, r#"{"detail":{"code":"never_seen_before"}}"#), "rejected the request")
+        (s4ts.trial.say(429, "{}"), "busy")
+        (s4ts.trial.say(503, ""), "having problems")
+        (s4ts.trial.say(422, r#"{"detail":[{"msg":"sk_test"}]}"#), "rejected the request")
+        (s4ts.trial.say(502, "<html>"), "having problems")
+        (s4ts.trial.say(400, r#"["sk_test"]"#), "rejected the request")
+        (s4ts.trial.say(302, ""), "unexpected response")
+        (s4ts.trial.fall(.Offline), "connection to ElevenLabs failed")
+        (s4ts.trial.fall(.Lost), "connection to ElevenLabs failed")
+        (s4ts.trial.fall(.TimedOut), "too long to respond")
+        (s4ts.trial.fall(.TooBig), "unexpected response")
+    ] {
+        for which in 0u64..3 {
+            provide { s4ts.trial.Script([turn.clone()]) } {
+                let why = reason(which)
+                assert why.contains(part) && !why.contains(KEY)
+                assert is_bad_key(why) == (part == "rejected the API key")
+                assert s4ts.trial.Asked.asked().len() == 1
+            }
+        }
+    }
+    for which in 0u64..2 {
+        provide { s4ts.trial.Script([s4ts.trial.say(200, "[]")]) } { assert reason(which).contains("unexpected response") }
+    }
+}
+
+test "a missing permission is named" {
+    for reply in [(401u32, r#"{"detail":{"status":"missing_permissions"}}"#), (403u32, r#"{"detail":{"code":"insufficient_permissions","message":"Not allowed."}}"#)] {
+        for (which, setting) in [(0u64, "Voices to Read"), (1u64, "Speech to Text to Access"), (2u64, "Text to Speech to Access")] {
+            provide { s4ts.trial.Script([s4ts.trial.say(reply.0, reply.1)]) } { assert reason(which).contains("open API Keys, edit the key and set $setting.") }
+        }
+    }
+    for (named, part) in [("voices_read", "no access to Voices"), ("never_seen", "does not allow")] {
+        let reply = "{\"detail\":{\"status\":\"missing_permissions\",\"message\":\"The API key you used is missing the permission $named to execute this operation.\"}}"
+        provide { s4ts.trial.Script([s4ts.trial.say(401, reply)]) } { assert reason(2).contains(part) && !reason(2).contains(named) }
+    }
+}

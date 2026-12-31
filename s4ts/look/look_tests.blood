@@ -1,0 +1,46 @@
+namespace s4ts.look
+
+/// The place of the wave and of the tint that a name gets.
+fn places(name: str) -> (u64, u64) {
+    let found = figure(name)
+    let wave: u64 = 99
+    let tint: u64 = 99
+    for i in 0..WAVES.len() { if WAVES[i] == found.wave { wave = i } }
+    for i in 0..TINTS.len() { if TINTS[i] == found.tint { tint = i } }
+    (wave, tint)
+}
+
+test "a voice keeps the figure that it had in earlier versions" {
+    for (name, wave, tint) in [
+        ("Eldrin", 10u64, 6u64), ("Rachel", 1, 5), ("60dB", 2, 7), ("Sarah - Mature, Confident", 0, 6), ("ÉLODIE Ünal", 1, 4), ("x".repeat(200), 1, 7), ("", 18, 1)
+    ] {
+        assert places(name) == (wave, tint)
+    }
+}
+
+/// What someone sees who looks at a window over a desktop, where macOS mixes what pixels say.
+priv fn seen(layers: Vec<ui.Color>, desktop: f32) -> f32 {
+    let (held, solid): (f32, f32) = (0.0, 0.0)
+    for c in layers {
+        held = held * (1.0 - c.a) + c.g * c.a
+        solid = solid * (1.0 - c.a) + c.a
+    }
+    let said = if held <= 0.0031308 { held * 12.92 } else { 1.055 * std.f32.pow(held, 1.0 / 2.4) - 0.055 }
+    said + (1.0 - solid) * desktop
+}
+
+priv fn drawn(ground: f32, top: u32, alpha: f32) -> f32 { ground * (1.0 - alpha) + ((top >> 8) & 255).to_f32() / 255.0 * alpha }
+
+test "glass is as clear as in a drawing" {
+    for (look, desktops) in [(SILVER, [0.5f32, 0.7, 0.9]), (BLACK, [0.1f32, 0.3, 0.5])] {
+        for desktop in desktops {
+            let glass = laid(look.veil, look.shade, 0, 0.0)
+            let shell = drawn(desktop, look.veil, look.shade)
+            assert std.f32.abs(seen([glass], desktop) - shell) < 0.005
+            assert std.f32.abs(seen([glass, laid(look.panel, look.panel_shows, look.veil, look.shade)], desktop) - drawn(shell, look.panel, look.panel_shows)) < 0.005
+            for alpha in [look.chip, 0.11f32, 0.2] {
+                assert std.f32.abs(seen([glass, laid(look.ink, alpha, look.veil, look.shade)], desktop) - drawn(shell, look.ink, alpha)) < 0.02
+            }
+        }
+    }
+}

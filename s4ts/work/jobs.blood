@@ -1,0 +1,112 @@
+/// What takes time, so other threads do it, and what comes of it.
+namespace s4ts.work
+
+/// The keys that a job may use.
+pub struct KeyRing {
+    pub elevenlabs: str = ""
+    pub sixtydb: str = ""
+}
+
+/// Where the parts of S4TS are that aren't in the program.
+pub struct Places {
+    /// The settings and what goes with them.
+    pub root: str
+    /// The Whisper models.
+    pub models: str
+    /// Whisper itself.
+    pub library: str
+    /// The app's own type.
+    pub fonts: str = ""
+}
+
+pub enum Job {
+    // Of a recording, a file or some text. `job` is the session's number for it.
+    Listen { job: u64, device: str, flag: s4ts.system.Flag }
+    Hear { job: u64, flag: s4ts.system.Flag }
+    /// Close the microphone, whatever it heard.
+    Deafen
+    Read { job: u64, path: str, flag: s4ts.system.Flag }
+    Recognize { job: u64, audio: Vec<u8>, settings: s4ts.core.Settings, keys: KeyRing, flag: s4ts.system.Flag }
+    Synthesize { job: u64, text: str, settings: s4ts.core.Settings, keys: KeyRing, flag: s4ts.system.Flag }
+    Play { job: u64, audio: Vec<u8>, device: str, volume: f64, flag: s4ts.system.Flag }
+
+    // Of the window. `ticket` tells a late answer from the one it waits for.
+    Voices { ticket: u64, key: str, flag: s4ts.system.Flag }
+    /// Play a voice's sample, which is `audio` if it was heard before.
+    Sample { ticket: u64, address: str, audio: Vec<u8>, volume: f64, flag: s4ts.system.Flag }
+    Devices { ticket: u64 }
+    FetchModel { model: str, flag: s4ts.system.Flag }
+    WarmModel { model: str, device: str }
+    ReadKeys { environment: KeyRing }
+    MakeCable
+    /// Bring back the cable that S4TS once made, if this is it.
+    KeepCable { device: str }
+}
+
+/// What comes back, where a problem is a message for the user.
+pub enum Outcome {
+    Listening { job: u64, problem: str }
+    Heard { job: u64, audio: Vec<u8>, problem: str }
+    Recognized { job: u64, text: str, problem: str }
+    Synthesized { job: u64, audio: Vec<u8>, problem: str }
+    Played { job: u64, problem: str }
+    Voices { ticket: u64, voices: Vec<s4ts.voice.Voice>, problem: str }
+    /// The sample has arrived, and plays now.
+    SampleHere { ticket: u64, audio: Vec<u8> }
+    SampleOver { ticket: u64, problem: str }
+    Devices { ticket: u64, inputs: Vec<s4ts.sound.Device>, outputs: Vec<s4ts.sound.Device>, standard: str, problem: str }
+    ModelHere { model: str, problem: str }
+    ModelWarm { model: str, device: str, problem: str }
+    Keys { elevenlabs: s4ts.store.Key, sixtydb: s4ts.store.Key }
+    CableMade { problem: str }
+    CableKept
+}
+
+const MOST_FILE: u64 = 26214400
+
+fn read_recording(path: str) -> Vec<u8> needs { std.sys.Fs } fails { s4ts.core.Trouble } {
+    let size = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { e => fail trouble("Could not read $path: ${s4ts.store.why(e)}.") }
+    if size.len > MOST_FILE { fail trouble("Choose a WAV or MP3 file under 25 MiB.") }
+    let audio = std.sys.Fs.read(path) catch { e => fail trouble("Could not read $path: ${s4ts.store.why(e)}.") }
+    if audio.is_empty() { fail trouble("The recording is empty.") }
+    audio
+}
+
+fn trouble(message: str) -> s4ts.core.Trouble { s4ts.core.Trouble { message: message.clone() } }
+
+/// What all workers share. Whisper has one model open, and two attempts at a cable make two.
+pub struct Turns {
+    pub whisper: std.sync.Mutex<bool>
+    pub cable: std.sync.Mutex<bool>
+}
+
+pub fn Turns.new() -> Turns { Turns { whisper: std.sync.Mutex.new(false), cable: std.sync.Mutex.new(false) } }
+
+/// Once no worker is left.
+pub fn Turns.over(move t: Turns) {
+    let Turns { whisper, cable } = move t
+    let _ = std.sync.Mutex.into_inner(move whisper)
+    let _ = std.sync.Mutex.into_inner(move cable)
+}
+
+/// The text of a recording, with the service of the settings.
+pub fn recognize(audio: Vec<u8>, settings: s4ts.core.Settings, keys: KeyRing, flag: s4ts.system.Flag, places: Places, around: s4ts.ears.Surroundings, whisper: std.sync.Mutex<bool>) -> str needs { s4ts.system.Native, s4ts.system.Web, s4ts.system.Whisper, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { s4ts.core.Trouble } {
+    let s = settings
+    match s.recognizer {
+        "hex" => s4ts.ears.transcribe_hex(around, audio, s.hex_model, s.language, flag)?
+        "elevenlabs" => s4ts.voice.transcribe(keys.elevenlabs, audio, s.scribe_model, s.language, s.vocabulary, flag)?
+        _ => whisper.with { _ =>
+            // Another recording may have been before this one, and this one was cancelled meanwhile.
+            if flag.stopped() { fail trouble("Cancelled") }
+            s4ts.ears.model(s.whisper_model).open(places.models, places.library, s.whisper_device)?
+            s4ts.ears.listen(audio, s.language, s.vocabulary, flag)?
+        }
+    }
+}
+
+/// The text as sound, with the service of the settings.
+pub fn synthesize(text: str, settings: s4ts.core.Settings, keys: KeyRing, flag: s4ts.system.Flag) -> Vec<u8> needs { s4ts.system.Web } fails { s4ts.core.Trouble } {
+    let s = settings
+    if s.provider == "sixtydb" { return s4ts.voice.synthesize_sixtydb(keys.sixtydb, text, s.sixtydb_voice_id, flag)? }
+    s4ts.voice.synthesize(keys.elevenlabs, text, s.voice_id, s.tts_model, .{ stability: s.stability, similarity: s.similarity, speed: s.speed }, flag)?
+}

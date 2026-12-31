@@ -1,298 +1,300 @@
-"""Build the Blood speech engine, and optionally package the app.
+"""Build S4TS for this computer.
 
-    python scripts/build.py            update build/s4ts-engine if it is out of date
-    python scripts/build.py --bundle   also package the app in dist/ with PyInstaller
+    python3 scripts/build.py              make the app and its archive in dist/, and test it
+    python3 scripts/build.py --libraries  only get what `blood build` and `blood test` need
 
-The app calls ensure_engine() when it runs from source.
+Needs Python 3.9 or later, and nothing else from it. What comes from elsewhere has its checksum here.
 """
 
 import argparse
-import contextlib
 import hashlib
-import importlib.util
-import json
+import io
 import os
 import platform
+import plistlib
 import re
+import shlex
+import shutil
 import subprocess
 import sys
-import sysconfig
-import tempfile
-import time
-from collections.abc import Iterator
+import tarfile
+import urllib.request
+import zipfile
 from pathlib import Path
 
-try:
-    import fcntl
-except ImportError:  # Windows
-    fcntl = None
-    import msvcrt
-
 ROOT = Path(__file__).resolve().parent.parent
-WINDOWS = sys.platform == "win32"
-ENGINE_NAME = "s4ts-engine.exe" if WINDOWS else "s4ts-engine"
-_BUILD_SECONDS = 600
-_RELEASES = "https://github.com/anomalyco/blood/releases"
+BUILD, DIST = ROOT / "build", ROOT / "dist"
+BLOOD_RELEASES = "https://github.com/anomalyco/blood/releases"
 
-# The machine field of each executable format, for the CPUs Blood builds for.
-_MACHINES = {
-    ("darwin", 0x0100000C): "darwin-arm64",
-    ("darwin", 0x01000007): "darwin-x86_64",
-    ("linux", 183): "linux-arm64",
-    ("linux", 62): "linux-x86_64",
-    ("win32", 0xAA64): "win32-arm64",
-    ("win32", 0x8664): "win32-x86_64",
+# Whisper: https://github.com/ggml-org/whisper.cpp/releases/tag/b5907
+WHISPER = "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/"
+WHISPER_FILES = {
+    "macos-arm64": ("whisper-b5907-xcframework.zip", "2482ad38f3c8f25a0521d284c9ad3e5838aaa812f57c936f32624b9b7b1bc36c"),
+    "windows-x64": ("whisper-bin-x64.zip", "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b"),
+    "linux-x64": ("whisper-bin-ubuntu-x64.tar.gz", "a6199027fe5b4239c84171d2bca4c0ff44ec86a515494d5a39b237b212d429bd"),
+    "linux-arm64": ("whisper-bin-ubuntu-arm64.tar.gz", "da2e86ac058e1db0281167355428665b82c0d92e4506d186a3894bec55ceefef"),
+}
+# What draws the window on Linux: https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1
+WGPU = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/"
+WGPU_FILES = {
+    "linux-x64": ("wgpu-linux-x86_64-release.zip", "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"),
+    "linux-arm64": ("wgpu-linux-aarch64-release.zip", "015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a"),
 }
 
 
-def ensure_engine() -> Path:
-    """Return the path of an up-to-date engine, building it first if needed.
-
-    Prints nothing. Raises RuntimeError with a message that says what to fix.
-    """
-    engine = ROOT / "build" / ENGINE_NAME
-    stamp = ROOT / "build" / "s4ts-engine.json"
-    try:
-        # Taken before building, so an edit made meanwhile causes another build.
-        inputs = _inputs()
-        if _is_current(engine, stamp, inputs):
-            return engine
-        engine.parent.mkdir(exist_ok=True)
-        with _lock(ROOT / "build" / "s4ts-engine.lock"):
-            if not _is_current(engine, stamp, inputs):  # Nobody else built it meanwhile.
-                _build(engine, inputs["target"])
-                stamp.write_text(json.dumps(inputs | {"engine": _hash(engine)}), "utf-8")
-    except OSError as error:
-        raise RuntimeError(f"Could not build the speech engine: {error}") from error
-    return engine
+class Problem(Exception):
+    """Something that the person at the keyboard can fix."""
 
 
-def manifest(field: str) -> str:
+def manifest(field):
     """Return a text field of package.blood, such as version or toolchain."""
-    text = (ROOT / "package.blood").read_text("utf-8")
-    match = re.search(rf'^\s*{field}:\s*"([^"]+)"', text, re.MULTILINE)
-    if match is None:
-        raise RuntimeError(f"package.blood has no {field} field.")
-    return match[1]
+    found = re.search(rf'^\s*{field}:\s*"([^"]+)"', (ROOT / "package.blood").read_text("utf-8"), re.MULTILINE)
+    if not found:
+        raise Problem(f"package.blood has no {field}.")
+    return found[1]
 
 
-def _inputs() -> dict[str, str]:
-    """Describe everything that decides what the build produces."""
-    sources = [ROOT / "package.blood", *sorted((ROOT / "engine").rglob("*.blood"))]
-    if (lock := ROOT / "package.lock").exists():
-        sources.append(lock)
-    digest = hashlib.sha256()
-    for path in sources:
-        digest.update(f"{path.relative_to(ROOT).as_posix()} {_hash(path)}\n".encode())
-    return {
-        "target": _target(),
-        "cpu": _environment()["BLOOD_CPU"],
-        "sources": digest.hexdigest(),
-    }
+def this_target():
+    system = {"darwin": "macos", "win32": "windows", "linux": "linux"}.get(sys.platform, sys.platform)
+    machine = {"amd64": "x64", "x86_64": "x64", "aarch64": "arm64"}.get(platform.machine().lower(), platform.machine().lower())
+    target = f"{system}-{machine}"
+    if target not in WHISPER_FILES:
+        raise Problem(f"S4TS can't be built for {target}. It can for {', '.join(WHISPER_FILES)}.")
+    return target
 
 
-def _is_current(engine: Path, stamp: Path, inputs: dict[str, str]) -> bool:
-    """Compare contents, as Git and shared folders do not keep modification times."""
-    try:
-        return json.loads(stamp.read_bytes()) == inputs | {"engine": _hash(engine)}
-    except (OSError, ValueError):  # Not built here yet, or interrupted.
-        return False
+def fetch(base, name, checksum):
+    """Return the contents of a file, from build/downloads if it is there already."""
+    kept = BUILD / "downloads" / name
+    if not kept.is_file():
+        print(f"Downloading {name}", file=sys.stderr, flush=True)
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        part = kept.with_name(name + ".part")
+        with urllib.request.urlopen(base + name, timeout=60) as answer, part.open("wb") as file:
+            shutil.copyfileobj(answer, file)
+        part.replace(kept)
+    data = kept.read_bytes()
+    if hashlib.sha256(data).hexdigest() != checksum:
+        kept.unlink()
+        raise Problem(f"{name} is not the file that S4TS was tested with. Try again.")
+    return data
 
 
-@contextlib.contextmanager
-def _lock(path: Path) -> Iterator[None]:
-    """Let one process build at a time. Blood stops the older of two builds.
+def write(path, data, runs=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    path.chmod(0o755 if runs else 0o644)
 
-    The system drops the lock if its holder dies, so it is never left behind.
-    """
-    with path.open("ab") as file:
-        file.seek(0)
-        if fcntl:
-            fcntl.flock(file, fcntl.LOCK_EX)
-            yield
+
+def put_whisper(target, folder):
+    """Put Whisper into a folder, in the shape in which S4TS looks for it."""
+    data = fetch(WHISPER, *WHISPER_FILES[target])
+    if folder.exists():
+        shutil.rmtree(folder)
+    if target.startswith("linux"):
+        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+            for item in archive.getmembers():
+                name = item.name.rpartition("/")[2]
+                # Each library once, under the name by which the others ask for it.
+                if re.fullmatch(r"lib(whisper|ggml|ggml-base)\.so\.\d+|libggml-cpu[\w-]*\.so", name):
+                    write(folder / name, archive.extractfile(item).read(), runs=True)
+        return
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        if target.startswith("windows"):
+            for name in archive.namelist():
+                if re.fullmatch(r"Release/(whisper|ggml|ggml-base|ggml-cpu-\w+)\.dll", name):
+                    write(folder / name.rpartition("/")[2], archive.read(name))
             return
-        deadline = time.monotonic() + _BUILD_SECONDS
-        while True:
-            try:
-                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
-                break
-            except OSError:
-                if time.monotonic() > deadline:
-                    raise
-                time.sleep(0.1)
-        try:
-            yield
-        finally:
-            msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
+        inside = "build-apple/whisper.xcframework/macos-arm64_x86_64/whisper.framework/Versions/A/"
+        framework = folder / "whisper.framework"
+        library = framework / "Versions" / "A" / "whisper"
+        write(library, archive.read(inside + "whisper"), runs=True)
+        write(framework / "Versions" / "A" / "Resources" / "Info.plist", archive.read(inside + "Resources/Info.plist"))
+    run("lipo", library, "-thin", "arm64", "-output", library)
+    (framework / "Versions" / "Current").symlink_to("A")
+    for name in ("whisper", "Resources"):
+        (framework / name).symlink_to(f"Versions/Current/{name}")
+    run("codesign", "--force", "--sign", "-", framework)
 
 
-def _build(engine: Path, target: str) -> None:
-    compiler = _find_compiler(manifest("toolchain"))
-    # The engine only appears under its real name once it is complete and checked.
-    with tempfile.TemporaryDirectory(
-        prefix="engine-", dir=engine.parent, ignore_cleanup_errors=True
-    ) as folder:
-        output = Path(folder) / ENGINE_NAME
-        code, log = _run([compiler, "build", "--release", "--no-color", "-o", output])
-        if code != 0 or not output.is_file():
-            raise RuntimeError(
-                f"Blood could not build the speech engine (exit code {code}).\n{log}"
-            )
-        built = _binary_target(output)
-        if built != target:
-            raise RuntimeError(
-                f"{compiler} built an engine for {built}, but this Python needs "
-                f"{target}. Use a Python and a Blood compiler for the same system."
-            )
-        for attempt in range(6):
-            try:
-                os.replace(output, engine)
-                break
-            except PermissionError as error:
-                # A new Windows binary may be locked briefly while it is scanned.
-                if not WINDOWS or attempt == 5:
-                    raise RuntimeError(
-                        f"Could not replace {engine}. Close S4TS and try again."
-                    ) from error
-                time.sleep(0.1)
+def put_wgpu(target):
+    """Get the library that draws the window. Only Linux needs one, and Blood takes its headers from the system's folders alone."""
+    folder, ready = BUILD / "wgpu", True
+    with zipfile.ZipFile(io.BytesIO(fetch(WGPU, *WGPU_FILES[target]))) as archive:
+        for name in archive.namelist():
+            # The other library in there would have to be on every computer.
+            if name.endswith("lib/libwgpu_native.a") or re.search(r"include/.+\.h$", name):
+                write(folder / name, archive.read(name))
+                there = Path("/usr/local") / name
+                ready = ready and there.is_file() and there.read_bytes() == archive.read(name)
+    if ready:
+        return None
+    return f"cp -R {shlex.quote(str(folder / 'include'))} {shlex.quote(str(folder / 'lib'))} /usr/local/"
 
 
-def _find_compiler(version: str) -> Path:
-    """Return a compiler that uses the pinned version for this project.
-
-    Blood reads the pin and switches by itself when that version is installed, so
-    the user's default version can stay different.
-    """
-    name = "blood.exe" if WINDOWS else "blood"
-    home = Path.home() / ".blood"
-    path = os.environ.get("PATH", "").split(os.pathsep)
-    folders = [Path(entry.strip('"')) for entry in path]
-    folders.append(home / "bin")
-    if WINDOWS and (local := os.environ.get("LOCALAPPDATA")):
-        folders.append(Path(local) / "Programs" / "Blood" / "bin")
-    folders.append(home / "toolchains" / f"v{version}")
-
-    # A relative PATH entry could run a program from the current directory.
-    compilers = [folder / name for folder in folders if folder.is_absolute()]
-    rejected = []
-    for compiler in dict.fromkeys(compilers):
-        if not os.access(compiler, os.X_OK):
-            continue
-        try:
-            code, output = _run([compiler, "--version"])
-        except (OSError, RuntimeError) as error:
-            rejected.append((compiler, error))
-            continue
-        found = re.match(r"blood (\S+)", output)
-        if code == 0 and found and found[1] == version:
-            return compiler
-        rejected.append((compiler, output or f"exit code {code}"))
-
-    lines = [f"Building the speech engine needs Blood {version}."]
-    if rejected:
-        lines += ["Found only:", *(f"  {path}: {why}" for path, why in rejected)]
-    if rejected and not WINDOWS:  # Blood cannot download itself there yet.
-        lines.append(f"Run: {rejected[0][0]} toolchain install {version}")
-    else:
-        lines.append(f"Install v{version} from {_RELEASES}")
-    raise RuntimeError("\n".join(lines))
+def run(*command, **more):
+    """Run a program in the project's folder, and stop if it fails."""
+    done = subprocess.run([str(word) for word in command], check=False, cwd=ROOT, stdin=subprocess.DEVNULL, **more)
+    if done.returncode:
+        said = (done.stdout or b"").decode("utf-8", "replace") + (done.stderr or b"").decode("utf-8", "replace")
+        raise Problem(f"{Path(command[0]).name} failed with exit code {done.returncode}.\n{said}".rstrip())
+    return done
 
 
-def _run(command: list[str | Path]) -> tuple[int, str]:
-    """Run Blood in the project folder and return its exit code and output."""
-    try:
-        result = subprocess.run(
-            command,
-            check=False,
-            cwd=ROOT,
-            env=_environment(),
-            stdin=subprocess.DEVNULL,  # Never wait for an answer to a prompt.
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=_BUILD_SECONDS,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except subprocess.TimeoutExpired as error:
-        raise RuntimeError(
-            f"{command[0]} did not finish within {_BUILD_SECONDS // 60} minutes."
-        ) from error
-    return result.returncode, result.stdout.decode("utf-8", "replace").strip()
+def environment(target):
+    """What the compiler finds in its environment."""
+    env = {name: value for name, value in os.environ.items() if name not in ("ELEVENLABS_API_KEY", "SIXTYDB_API_KEY", "BLOOD_TOOLCHAIN")}
+    if not target.startswith("macos"):
+        # The defaults need AVX2, and on ARM what a Raspberry Pi 4 doesn't have.
+        env.setdefault("BLOOD_CPU", "x86-64" if target.endswith("x64") else "generic")
+    if target.startswith("linux"):
+        env["BLOOD_NO_RELR"] = "1"  # Ubuntu 22.04 doesn't know this way to shorten a program.
+        command = put_wgpu(target)
+        if command:
+            raise Problem(f"The window needs wgpu-native. Install it with this command, then try again:\n  sudo {command}")
+        if "BLOOD_CC" not in env:
+            newest = next((f"clang-{n}" for n in range(30, 18, -1) if shutil.which(f"clang-{n}")), None)
+            if newest:
+                env["BLOOD_CC"] = newest
+    return env
 
 
-def _environment() -> dict[str, str]:
-    environment = dict(os.environ)
-    environment.pop("ELEVENLABS_API_KEY", None)
-    environment.pop("SIXTYDB_API_KEY", None)
-    environment.pop("BLOOD_TOOLCHAIN", None)  # It would override package.blood.
-    # Blood's default needs AVX2 on x86-64, which not every user's computer has.
-    environment.setdefault("BLOOD_CPU", "generic")
-    return environment
+def compiler(env):
+    """Return the Blood that this project asks for."""
+    version = manifest("toolchain")
+    name = "blood.exe" if os.name == "nt" else "blood"
+    folders = [Path(entry.strip('"')) for entry in env.get("PATH", "").split(os.pathsep)]
+    folders += [Path.home() / ".blood" / "bin", Path.home() / ".blood" / "toolchains" / f"v{version}"]
+    if env.get("LOCALAPPDATA"):
+        folders.append(Path(env["LOCALAPPDATA"]) / "Programs" / "Blood" / "bin")
+    for folder in folders:
+        found = folder / name
+        # A relative folder could hold anything.
+        if folder.is_absolute() and os.access(found, os.X_OK):
+            asked = subprocess.run([found, "--version"], check=False, cwd=ROOT, env=env, capture_output=True, timeout=60)
+            if asked.stdout.decode("utf-8", "replace").split()[1:2] == [version]:
+                return found
+    raise Problem(f"This needs Blood {version}: {BLOOD_RELEASES}/tag/v{version}")
 
 
-def _target() -> str:
-    """Return the system and CPU of this Python, which PyInstaller also targets."""
-    machine = platform.machine()
-    if WINDOWS:  # There, platform reports the computer even when Python is emulated.
-        machine = sysconfig.get_platform().removeprefix("win-")
-    machine = machine.lower()
-    machine = {"amd64": "x86_64", "aarch64": "arm64"}.get(machine, machine)
-    return f"{sys.platform}-{machine}"
+def put_common(folder):
+    """The typeface and the licences of all that comes with S4TS."""
+    shutil.copytree(ROOT / "assets" / "fonts", folder / "fonts")
+    shutil.copytree(ROOT / "assets" / "licenses", folder / "licenses")
 
 
-def _binary_target(path: Path) -> str:
-    """Read the system and CPU from an executable's header."""
-    data = path.read_bytes()
-    key = None
-    if data[:4] == b"\xcf\xfa\xed\xfe":
-        key = "darwin", int.from_bytes(data[4:8], "little")
-    elif data[:4] == b"\x7fELF":
-        key = "linux", int.from_bytes(data[18:20], "little")
-    elif data[:2] == b"MZ":
-        header = int.from_bytes(data[60:64], "little")
-        key = "win32", int.from_bytes(data[header + 4 : header + 6], "little")
-    return _MACHINES.get(key, "an unknown system")
+def pack_mac(program):
+    app = DIST / "S4TS.app"
+    if app.exists():
+        shutil.rmtree(app)
+    inside = app / "Contents"
+    write(inside / "MacOS" / "S4TS", program.read_bytes(), runs=True)
+    put_common(inside / "Resources")
+    shutil.copy(ROOT / "assets" / "s4ts.icns", inside / "Resources")
+    put_whisper("macos-arm64", inside / "Frameworks")
+    about = {
+        "CFBundleName": "S4TS",
+        "CFBundleDisplayName": "S4TS",
+        "CFBundleIdentifier": "io.github.cyr1en.s4ts",
+        "CFBundleExecutable": "S4TS",
+        "CFBundleIconFile": "s4ts.icns",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": manifest("version"),
+        "CFBundleVersion": manifest("version"),
+        "LSMinimumSystemVersion": "15.0",
+        "NSHighResolutionCapable": True,
+        "NSMicrophoneUsageDescription": "S4TS records your voice to turn it into text and speech.",
+    }
+    write(inside / "Info.plist", plistlib.dumps(about))
+    run("codesign", "--force", "--sign", "-", app)
+    run("codesign", "--verify", "--deep", "--strict", app)
+    archive = DIST / "S4TS-macOS-arm64.zip"
+    archive.unlink(missing_ok=True)
+    run("ditto", "-c", "-k", "--keepParent", app, archive)
+    return inside / "MacOS" / "S4TS", archive
 
 
-def _hash(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def windowed(program):
+    """Return the program without the console window that Windows would open for it."""
+    data = bytearray(program)
+    header = int.from_bytes(data[60:64], "little")
+    subsystem = header + 24 + 68
+    if data[header : header + 4] != b"PE\0\0" or int.from_bytes(data[subsystem : subsystem + 2], "little") != 3:
+        raise Problem("The program that Blood made for Windows has an unexpected shape.")
+    data[subsystem : subsystem + 2] = (2).to_bytes(2, "little")
+    return bytes(data)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Build S4TS.")
-    parser.add_argument("--bundle", action="store_true", help="also package the app in dist/")
-    options = parser.parse_args()
-    try:
-        print(ensure_engine())
-    except RuntimeError as error:
-        print(error, file=sys.stderr)
-        return 1
-    if not options.bundle:
-        return 0
-    if importlib.util.find_spec("PyInstaller") is None:
-        print(
-            "Packaging needs PyInstaller. Run: "
-            f"{sys.executable} -m pip install -r requirements-dev.txt",
-            file=sys.stderr,
-        )
-        return 1
-    command = [sys.executable, "-m", "PyInstaller", "--noconfirm", "S4TS.spec"]
-    result = subprocess.run(command, check=False, cwd=ROOT)
-    if result.returncode:
-        return result.returncode
-    app = ROOT / "dist" / "S4TS" / ("S4TS.exe" if WINDOWS else "S4TS")
-    if sys.platform == "darwin":
-        app = ROOT / "dist" / "S4TS.app" / "Contents" / "MacOS" / "S4TS"
-    try:
-        test = subprocess.run([app, "--self-test"], check=False, cwd=ROOT, timeout=60)
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        print(f"Could not verify the packaged application. {exc}", file=sys.stderr)
-        return 1
-    if test.returncode:
-        print("The packaged application failed its self-test.", file=sys.stderr)
-        return 1
-    print(f"Verified {app}")
-    return 0
+def put_runtime(folder):
+    """Microsoft's libraries for C and C++, which are not on every computer. Whisper and S4TS need them."""
+    finder = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+    found = run(finder, "-latest", "-products", "*", "-find", r"VC\Redist\MSVC\**\x64\Microsoft.VC*\*.dll", capture_output=True)
+    paths = {Path(line).name.lower(): Path(line) for line in found.stdout.decode("utf-8", "replace").splitlines() if "onecore" not in line.lower()}
+    for name in ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "vcomp140.dll"):
+        if name not in paths:
+            raise Problem(f"Visual Studio came without {name}. Add the C++ desktop workload to it.")
+        shutil.copy(paths[name], folder)
+
+
+def nobody(item):
+    """Leave out who made the archive."""
+    item.uid = item.gid = 0
+    item.uname = item.gname = ""
+    return item
+
+
+def pack_folder(target, program):
+    folder = DIST / "S4TS"
+    if folder.exists():
+        shutil.rmtree(folder)
+    put_common(folder)
+    put_whisper(target, folder / "whisper")
+    if target.startswith("windows"):
+        app = folder / "S4TS.exe"
+        write(app, windowed(program.read_bytes()))
+        write(folder / "S4TS.com", program.read_bytes())  # The same, for a terminal. "S4TS" finds this one first.
+        put_runtime(folder)
+        archive = DIST / "S4TS-Windows-x64.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as out:
+            for path in sorted(folder.rglob("*")):
+                out.write(path, path.relative_to(DIST))
+        return folder / "S4TS.com", archive
+    app = folder / "S4TS"
+    write(app, program.read_bytes(), runs=True)
+    shutil.copy(ROOT / "assets" / "s4ts.svg", folder)
+    archive = DIST / f"S4TS-{target}.tar.gz"
+    with tarfile.open(archive, "w:gz") as out:
+        out.add(folder, "S4TS", filter=nobody)
+    return app, archive
+
+
+def main():
+    options = argparse.ArgumentParser(description="Build S4TS for this computer.")
+    options.add_argument("--libraries", action="store_true", help="only get what `blood build` and `blood test` need")
+    options.add_argument("--no-test", action="store_true", help="don't start the finished app, for a computer without graphics")
+    options = options.parse_args()
+    target = this_target()
+    if options.libraries:
+        put_whisper(target, BUILD / "app" / "whisper")
+        command = put_wgpu(target) if target.startswith("linux") else None
+        if command:
+            print(f"Install wgpu-native with:\n  sudo {command}")
+        return
+    env = environment(target)
+    program = BUILD / "app" / ("s4ts.exe" if os.name == "nt" else "s4ts")
+    program.parent.mkdir(parents=True, exist_ok=True)
+    DIST.mkdir(exist_ok=True)
+    run(compiler(env), "build", "--release", "-o", program, env=env)
+    app, archive = pack_mac(program) if target.startswith("macos") else pack_folder(target, program)
+    if not options.no_test:
+        run(app, "--self-test", timeout=120)
+    print(f"{archive.relative_to(ROOT)}, {archive.stat().st_size / 1e6:.1f} MB")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        main()
+    except Problem as problem:
+        sys.exit(str(problem))
+    except (OSError, subprocess.TimeoutExpired) as problem:
+        sys.exit(f"Could not build S4TS: {problem}")

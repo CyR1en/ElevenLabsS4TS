@@ -1,0 +1,197 @@
+/// One job at a time: what comes next after each thing that happens. Nothing in here does the work.
+namespace s4ts.core
+
+/// Where a job came from.
+@derive(Copy, Eq)
+pub enum Origin { Button, Shortcut, Tray, File, Typed, Replay }
+
+/// What happened. A job's number fences off late answers of cancelled recordings, requests and
+/// playback.
+pub enum Event {
+    Press { origin: Origin }
+    Release { origin: Origin }
+    /// Start, or stop if it is recording, whatever the shortcut does.
+    Toggle { origin: Origin }
+    Stop
+    Cancel
+    /// Recognize a file, or the last recording again.
+    File
+    Speak { text: str }
+    /// `sound` says whether there still is audio to play.
+    Replay { sound: bool }
+    Captured { job: u64 }
+    Transcribed { job: u64, text: str }
+    Synthesized { job: u64 }
+    Played { job: u64 }
+    Delivered { job: u64 }
+    Failed { job: u64, reason: str }
+}
+
+/// What to do next.
+@derive(Copy, Eq)
+pub enum Action { Ignore, Record, Capture, Transcribe, Synthesize, Play, Copy, Paste, Done, Replayed, Cancelled, Failed }
+
+/// Whether this ends the job.
+pub fn Action.ends(a: Action) -> bool { a is .Done || a is .Replayed || a is .Cancelled || a is .Failed }
+
+pub struct Command {
+    pub action: Action
+    pub job: u64 = 0
+    pub origin: Origin = .Button
+    pub text: str = ""
+    pub original: str = ""
+    pub spoken: str = ""
+    /// Why it failed.
+    pub message: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Idle, Recording, Closing, Recognizing, Generating, Playing, Delivering, Replaying }
+
+pub struct Session {
+    pub settings: Settings = Settings {}
+    pub phase: Phase = .Idle
+    pub job: u64 = 0
+    pub history: History = History {}
+    priv origin: Origin = .Button
+    priv original: str = ""
+    priv spoken: str = ""
+    priv text: str = ""
+}
+
+pub fn Session.new(settings: Settings, history: History) -> Session {
+    Session { settings: settings.clone(), history: history.clone() }
+}
+
+/// The most characters that one request may have.
+pub const MOST_TEXT: u64 = 5000
+
+priv fn Session.advance(mut s: Session, phase: Phase, action: Action) -> Command {
+    s.phase = phase
+    Command {
+        action
+        job: s.job
+        origin: s.origin
+        text: s.text.clone()
+        original: s.original.clone()
+        spoken: s.spoken.clone()
+    }
+}
+
+priv fn Session.finish(mut s: Session, action: Action, message: str) -> Command {
+    let result = s.advance(.Idle, action)
+    result.message = message.clone()
+    s.origin = .Button
+    s.original = ""
+    s.text = ""
+    s.spoken = ""
+    result
+}
+
+priv fn Session.deliver(mut s: Session) -> Command {
+    if s.settings.delivery == "none" || s.origin is .Typed { return s.finish(.Done, "") }
+    // A click in S4TS moves the cursor here. Only the shortcut can know another window, so
+    // everything else copies instead.
+    if s.settings.delivery == "paste" && s.origin is .Shortcut { return s.advance(.Delivering, .Paste) }
+    s.advance(.Delivering, .Copy)
+}
+
+priv fn Session.generate(mut s: Session) -> Command fails { Trouble } {
+    require(std.text.char_count(s.text) <= MOST_TEXT, "Text exceeds the $MOST_TEXT character limit. Split it into shorter parts.")?
+    s.spoken = s.text.clone()
+    s.advance(.Generating, .Synthesize)
+}
+
+priv fn Session.start(mut s: Session, e: Event, access: Access) -> Command fails { Trouble } {
+    match e {
+        .Replay { sound } => {
+            require(sound, "There is no generated audio to replay.")?
+            s.job += 1
+            s.origin = .Replay
+            s.advance(.Replaying, .Play)
+        }
+        .Speak { text } => {
+            s.settings.check_access(access, true)?
+            s.job += 1
+            s.origin = .Typed
+            s.text = text.trim()
+            require(!s.text.is_empty(), "Enter some text to speak.")?
+            s.generate()?
+        }
+        .File => {
+            s.settings.check_access(access, false)?
+            s.job += 1
+            s.origin = .File
+            s.advance(.Recognizing, .Transcribe)
+        }
+        .Press { origin } => s.listen(origin, access)?
+        .Toggle { origin } => s.listen(origin, access)?
+        _ => Command { action: .Ignore }
+    }
+}
+
+priv fn Session.listen(mut s: Session, origin: Origin, access: Access) -> Command fails { Trouble } {
+    s.settings.check_access(access, false)?
+    s.job += 1
+    s.origin = origin
+    s.advance(.Recording, .Record)
+}
+
+priv fn Session.transition(mut s: Session, e: Event, access: Access) -> Command fails { Trouble } {
+    if s.phase is .Idle { return s.start(e, access)? }
+    if e is .Cancel { return s.finish(.Cancelled, "") }
+    if s.phase is .Recording {
+        let hold = s.settings.activation == "hold"
+        let over = match e {
+            .Release { origin } => hold && origin == s.origin
+            .Press { .. } => !hold
+            .Toggle { .. } => true
+            .Stop => true
+            _ => false
+        }
+        if over { return s.advance(.Closing, .Capture) }
+    }
+    let ignore = Command { action: .Ignore }
+    match e {
+        .Failed { job, reason } if job == s.job => s.finish(.Failed, reason)
+        .Captured { job } if job == s.job && s.phase is .Closing => s.advance(.Recognizing, .Transcribe)
+        .Transcribed { job, text } if job == s.job && s.phase is .Recognizing => {
+            s.original = text.trim()
+            s.text = prepare(s.original, s.settings.replacements)?
+            if s.settings.speak { s.generate()? } else { s.deliver() }
+        }
+        .Synthesized { job } if job == s.job && s.phase is .Generating => s.advance(.Playing, .Play)
+        .Played { job } if job == s.job && s.phase is .Playing => s.deliver()
+        .Played { job } if job == s.job && s.phase is .Replaying => s.finish(.Replayed, "")
+        .Delivered { job } if job == s.job && s.phase is .Delivering => s.finish(.Done, "")
+        _ => ignore
+    }
+}
+
+/// Take one event and say what to do now. `now` is in seconds since the Unix epoch.
+pub fn Session.send(mut s: Session, e: Event, access: Access, now: u64) -> Command {
+    let command = try { s.transition(e, access)? } catch {
+        Trouble { message } => s.finish(.Failed, message)
+    }
+    // Keep usable transcripts if a later step failed. Cancelled takes are private.
+    let incomplete = command.action is .Failed && (!command.original.is_empty() || !command.spoken.is_empty())
+    if command.action is .Done || incomplete {
+        s.history.record(.{
+            at: now
+            original: command.original.clone()
+            spoken: command.spoken.clone()
+            text: command.text.clone()
+            voice: if command.spoken.is_empty() { "" } else { s.settings.speaker() }
+            incomplete
+        })
+        s.history.prune(now, s.settings.history_days)
+    }
+    command
+}
+
+/// The name that history gives the voice in use. It only knows a 60dB voice by its service.
+pub fn Settings.speaker(s: Settings) -> str {
+    if s.provider == "sixtydb" { "60dB" }
+    else if !s.voice_name.is_empty() { s.voice_name.clone() }
+    else { s.voice_id.clone() }
+}

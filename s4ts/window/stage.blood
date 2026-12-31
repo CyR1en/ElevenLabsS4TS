@@ -1,0 +1,319 @@
+/// Between the program and the UI library: pictures for the graphics card, and where things are in
+/// the window once it has been drawn.
+namespace s4ts.window
+
+@derive(Copy, Eq)
+pub enum Win { Main, Over }
+
+/// The program with all that its window needs.
+pub struct Stage {
+    pub app: App
+    pub art: Art
+    /// What the window reported in this turn. It is dealt with after the turn.
+    pub inbox: Vec<Msg> = []
+    /// Pixels for each point.
+    pub scale: f32 = 2.0
+    /// Whether the sand moves where someone can see it.
+    pub moving: bool = false
+    /// When there is something to do again, on the runner's clock. Zero is never.
+    pub wake: u64 = 0
+    /// Where the words over other apps go, once there have been any.
+    pub over: Option<ui.app.Point> = .None
+    /// What the dialog is for that is open beside the window. Only Linux has such.
+    pub choosing: Option<Wish> = .None
+}
+
+pub fn Stage.new(move app: App) -> Stage {
+    let art = Art { look: app.look }
+    Stage { app, art }
+}
+
+/// Where a page is drawn. The names are those in `draw_window`.
+priv fn page_id() -> ui.Id { ui.Id.root().child("all").child("shell").child("panel").child("page") }
+
+/// The text of a field.
+pub fn App.field_id(a: App, f: Field) -> ui.Id {
+    let page = page_id()
+    let section = page.child("around ${a.section.title()}").child(a.section.title()).child("settings")
+    let whole = match f {
+        .Lines => page.child("composer").child("lines")
+        .Past => page.child("said").child("bar").child(f.key())
+        .Search => page.child("top").child("find").child(f.key())
+        .Connect => page.child("top").child("connect").child("words").child("key").child(f.key())
+        .Sixty => page.child("top").child("sixty page").child("voice").child(f.key())
+        .ElevenKey => section.child("ElevenLabs API key").child("value").child("key").child(f.key())
+        .SixtyKey => section.child("60dB API key").child("value").child("key").child(f.key())
+        .HexModel => section.child("Hex model ID").child("value").child(f.key())
+        .Language => section.child("Language code").child("value").child(f.key())
+        .Vocabulary | .Rules => section.child(f.key())
+        .Bind => section.child("Talk shortcut").child("value").child(f.key())
+    }
+    whole.child("text")
+}
+
+/// The list of the page, which can scroll.
+fn App.list_id(a: App) -> ui.Id {
+    let page = page_id()
+    match a.page {
+        .History => page.child("said").child("around list").child("list")
+        .Voices => page.child("top").child("around list").child("list")
+        .Settings => page.child("around ${a.section.title()}").child(a.section.title())
+    }
+}
+
+fn App.voice_row_id(a: App, at: u64) -> ui.Id { a.list_id().child("rows").child("voice").index(at) }
+fn foot_id() -> ui.Id { page_id().child("foot").child("quiet") }
+
+/// The fields that the window shows now.
+fn App.shown_fields(a: App) -> Vec<Field> {
+    match a.page {
+        .History => [.Lines, .Past]
+        .Voices => match a.voices_page() {
+            .Connect => [.Connect]
+            .List => [.Search]
+            .Sixty => [.Sixty]
+        }
+        .Settings => match a.section {
+            .Voice => [.ElevenKey, .SixtyKey]
+            .Recognition => [.HexModel, .Language, .Vocabulary, .Rules]
+            _ => []
+        }
+    }
+}
+
+/// A field that went away with its page has no way to say that it lost the cursor.
+fn App.let_go(mut a: App) -> bool needs { Reach } {
+    let field = a.focus ?? return false
+    if field is .Bind {
+        if a.page is .Settings && a.section is .Shortcut { return false }
+    } else {
+        for f in a.shown_fields() { if f == field { return false } }
+    }
+    a.handle(.Focused { field, on: false })
+    true
+}
+
+priv fn App.is_text(a: App, id: ui.Id) -> bool {
+    for f in a.shown_fields() { if id == a.field_id(f) { return true } }
+    false
+}
+
+/// How wide the text of a field will be, until the window has drawn it.
+priv fn App.guess(a: App, f: Field) -> f32 {
+    let page = a.width - COLUMN - s4ts.look.GAP - 2.0 * s4ts.look.INSET
+    match f {
+        .Lines => page - 140.0
+        .Past | .Search => page - 76.0
+        .Vocabulary | .Rules => page - 67.0
+        _ => page - 221.0
+    }
+}
+
+/// Break the text of a field into lines that fit.
+fn App.lay_field(mut a: App, f: Field, room: f32) needs { Ruler } {
+    let host = a.host
+    match f {
+        .Lines => a.fields.lines.lay(host, room)
+        .Past => a.fields.past.lay(host, room)
+        .Search => a.fields.search.lay(host, room)
+        .Connect => a.fields.connect.lay(host, room)
+        .Sixty => a.fields.sixty.lay(host, room)
+        .ElevenKey => a.fields.eleven_key.lay(host, room)
+        .SixtyKey => a.fields.sixty_key.lay(host, room)
+        .HexModel => a.fields.hex_model.lay(host, room)
+        .Language => a.fields.language.lay(host, room)
+        .Vocabulary => a.fields.vocabulary.lay(host, room)
+        .Rules => a.fields.rules.lay(host, room)
+        .Bind => {}
+    }
+}
+
+/// Look where things are after a frame. True if the next one has to show something else.
+fn App.look_at(mut a: App, scene: ui.Scene<Msg>) -> bool needs { Ruler } {
+    let changed = false
+    for f in a.shown_fields() {
+        let m = a.margins(f)
+        let room = if scene.rect_of(a.field_id(f)) is .Some(r) { r.w - m.left - m.right } else { a.guess(f) }
+        let before = a.writing(f).height()
+        if a.writing(f).room != room { changed = true }
+        a.lay_field(f, room)
+        if a.writing(f).height() != before { changed = true }
+    }
+    if scene.scroll_range_of(a.list_id()) is .Some(range) {
+        let bar = Bar { y: scene.scroll_of(a.list_id()), height: range.height, most: range.most }
+        let was = match a.page {
+            .History => a.past.bar
+            .Voices => a.voices.bar
+            .Settings => a.prefs.bar
+        }
+        if bar != was {
+            changed = true
+            match a.page {
+                .History => {
+                    a.past.bar = bar
+                    a.past.at_end = bar.y >= bar.most - 2.0
+                }
+                .Voices => a.voices.bar = bar
+                .Settings => a.prefs.bar = bar
+            }
+        }
+    }
+    if a.tip is .Some(tip) {
+        let at = scene.rect_of(tip.of) ?? ui.Rect.zero()
+        if at != tip.at {
+            a.tip = .Some(.{ at, ..tip.clone() })
+            changed = true
+        }
+    }
+    if a.menu is .Some(m) {
+        let at = scene.rect_of(m.from) ?? ui.Rect.zero()
+        if m.at.w == 0.0 && at.w > 0.0 {
+            a.menu = .Some(.{ at, ..m.clone() })
+            changed = true
+        }
+    }
+    changed
+}
+
+// Pictures
+
+/// The colours in which the window shows icons.
+priv fn icon_inks(look: s4ts.look.Finish) -> Vec<u32> { [look.soft, look.faint, look.ink, look.key_ink] }
+
+/// Make the icons, and the figures that are in sight. At most `most` figures at once, as they take
+/// time. True if there is anything new.
+fn Stage.paint_art(mut s: Stage, mut w: ui.Window, most: u64) -> bool needs { ui.WindowHost } {
+    let scale = s.scale
+    let new = false
+    if s.art.icons.is_empty() {
+        new = true
+        s.art.scale = scale
+        s.art.grain = w.upload_image(s4ts.look.grain(s.art.look), s4ts.look.GRAIN, s4ts.look.GRAIN)
+        let all: [s4ts.look.Glyph; 11] = [.Copy, .Stop, .Play, .Voice, .File, .Sound, .Call, .Chevron, .Retry, .More, .Done]
+        let look = s.art.look
+        for glyph in all {
+            let pixels = glyph.pixels((18.0 * scale).round().to_u64())
+            for rgb in icon_inks(look) { s.art.add_icon(mut w, glyph, rgb, 18, pixels, scale) }
+        }
+        for glyph in [s4ts.look.Glyph.Sound, s4ts.look.Glyph.Call] {
+            let pixels = glyph.pixels((22.0 * scale).round().to_u64())
+            for rgb in [look.lit_ink, look.faint] { s.art.add_icon(mut w, glyph, rgb, 22, pixels, scale) }
+        }
+    }
+    let made: u64 = 0
+    for (figure, side) in s.app.figures_in_sight() {
+        if !s.art.engraving(figure, side).is_none() { continue }
+        if made == most { return true }
+        made += 1
+        new = true
+        let pixels = (side.to_f32() * scale).round().to_u64()
+        s.art.engraved.push(.{ figure, side, image: w.upload_image(s4ts.look.engraving(figure, pixels, scale, s.art.look), pixels, pixels) })
+    }
+    new
+}
+
+priv fn Art.add_icon(mut art: Art, mut w: ui.Window, glyph: s4ts.look.Glyph, rgb: u32, side: u64, white: Vec<u8>, scale: f32) needs { ui.WindowHost } {
+    let pixels = white.clone()
+    for i in 0..pixels.len() / 4 {
+        pixels[4 * i] = ((rgb >> 16) & 255).to_u8()
+        pixels[4 * i + 1] = ((rgb >> 8) & 255).to_u8()
+        pixels[4 * i + 2] = (rgb & 255).to_u8()
+    }
+    let n = (side.to_f32() * scale).round().to_u64()
+    art.icons.push(.{ glyph, rgb, side, image: w.upload_image(pixels, n, n) })
+}
+
+priv fn App.figures_in_sight(a: App) -> Vec<(s4ts.look.Figure, u64)> {
+    let out: Vec<(s4ts.look.Figure, u64)> = []
+    if a.page is .History { for line in a.past.lines { if line.day.is_empty() { out.push((if line.voice.is_empty() { s4ts.look.RULED } else { s4ts.look.figure(line.voice) }, 34)) } } }
+    if a.page is .Voices && a.voices_page() is .List {
+        let (first, end) = a.rows_in_sight()
+        for i in first..end { out.push((s4ts.look.figure(a.voices.rows[i].name), 46)) }
+    }
+    out
+}
+
+/// Forget all pictures, for another finish or another display.
+fn Art.drop(mut art: Art, mut w: ui.Window) needs { ui.WindowHost } {
+    for i in art.icons { w.release_image(i.image) }
+    for e in art.engraved { w.release_image(e.image) }
+    w.release_image(art.grain)
+    art.grain = ui.ImageId.none()
+    art.icons = []
+    art.engraved = []
+}
+
+/// Draw the plate anew, if it has changed.
+fn Stage.paint_plate(mut s: Stage, mut w: ui.Window) needs { ui.WindowHost } {
+    if !s.app.plate.stale { return }
+    let side = (s.app.plate_side() * s.scale).round().to_u64()
+    let around = (18.0 * s.app.plate_side() / COLUMN * s.scale).round().to_u64()
+    s.app.plate.paint(side, around, if s.scale > 1.5 { 2 } else { 1 }, s.art.look, false)
+    s.art.plate = show_plate(mut w, s.art.plate, mut s.app.plate.picture.pixels, side)
+}
+
+/// The same for the small plate over other apps.
+fn Stage.paint_small(mut s: Stage, mut w: ui.Window) needs { ui.WindowHost } {
+    if !s.app.small.stale { return }
+    let side = (DISC * s.scale).round().to_u64()
+    s.app.small.paint(side, 0, 1, s.art.look, true)
+    s.art.small = show_plate(mut w, s.art.small, mut s.app.small.picture.pixels, side)
+}
+
+/// The windows as they should be.
+pub fn declare(s: Stage, mut sh: ui.app.Shell<Win, Msg>) {
+    let a = s.app
+    let theme = if a.look.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    sh.window_with(.Main, "S4TS", .{
+        kind: .Standard { initial_size: .{ w: a.width, h: a.height }, min: .Some(.{ w: LEAST_WIDTH.to_f32(), h: LEAST_HEIGHT.to_f32() }), close: .Ask, visible: a.shown }
+        theme, motion: if a.still { .Instant } else { .Full }, capacity: 2048
+    })
+    sh.on_close(.Closed)
+    sh.on_quit(.Quit)
+    sh.on_change { info => .Resized { width: info.w, height: info.h, focused: info.focused } }
+    if a.overlay.shown || s.over is .Some(_) {
+        sh.window_with(.Over, "S4TS", .{ kind: .OverlayHud { size: .{ w: a.overlay.wide, h: OVER }, origin: s.over, ignores_mouse: true, visible: a.overlay.shown }, theme, capacity: 64 })
+    }
+    if s.moving { sh.every("frame", std.time.millis(16), .Frame) }
+    if a.focus is .Some(_) && a.focused && a.shown { sh.every("blink", std.time.millis(530), .Blink) }
+    if s.wake > 0 { sh.at("wake", s.wake, .Woken) }
+}
+
+/// After a turn: make what the next frame needs. True if there has to be one.
+fn Stage.after(mut s: Stage, mut r: ui.app.Runner<Win, Msg>) -> bool needs { ui.WindowHost, Ruler, std.sys.Clock } {
+    let changed = false
+    let info = r.window(.Main) ?? return false
+    if info.scale != s.scale || s.art.look != s.app.look {
+        s.scale = info.scale
+        let _ = r.with_window(.Main) { mut w => s.art.drop(mut w) }
+        s.art.look = s.app.look
+        s.app.plate.stale = true
+        s.app.small.stale = true
+        changed = true
+    }
+    let at = r.find_slot(.Main) ?? return changed
+    let leased = r.take_slot(at)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(at, move lw)
+        s.app.host = lw.sh.host_handle()
+        if s.app.look_at(lw.session.scene) { changed = true }
+        let over = lw.session.scene.hovered()
+        if s.app.point_to(over, !lw.session.scene.pressed().is_none()) { changed = true }
+        let _ = lw.sh.set_cursor(if over.is_none() { ui.PointerCursor.Default } else if s.app.is_text(over) { ui.PointerCursor.Text } else { ui.PointerCursor.Pointer })
+        if s.paint_art(mut lw.sh, 6) { changed = true }
+        s.paint_plate(mut lw.sh)
+    }
+    if s.app.overlay.shown {
+        s.app.overlay.wide = s.app.over_width()
+        let _ = r.with_window(.Over) { mut w => s.paint_small(mut w) }
+    }
+    changed
+}
+
+/// The app's own type, each weight in a slot of its own.
+fn fonts(mut r: ui.app.Runner<Win, Msg>, folder: str) needs { ui.WindowHost } {
+    r.font(s4ts.look.TEXT, "$folder/MonaSans-Regular.ttf")
+    r.font(s4ts.look.MEDIUM, "$folder/MonaSans-Medium.ttf")
+    r.font(s4ts.look.STRONG, "$folder/MonaSans-SemiBold.ttf")
+    r.font(s4ts.look.DISPLAY, "$folder/MonaSansDisplaySemiExpanded-Medium.ttf")
+}

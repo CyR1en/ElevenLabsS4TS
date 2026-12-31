@@ -1,0 +1,224 @@
+namespace s4ts.window
+
+pub const NO_VOICE: str = "No voice yet"
+
+/// The next thing to set up before S4TS can work.
+@derive(Copy, Eq)
+pub enum Lack {
+    /// The system's store for keys hasn't answered yet.
+    Keys
+    Key, Voice, Scribe, Refused, Fixed, Hex
+}
+
+pub struct Missing { pub lack: Lack, pub reason: str }
+
+/// How long a message stays, and how long it takes until a wait needs a word, in milliseconds.
+const FADES: u64 = 4000
+const SLOW: u64 = 7000
+
+/// What still has to be set up, if anything. What is typed needs no recognizer.
+pub fn App.missing(a: App, typed: bool) -> Option<Missing> {
+    let c = a.control.session.settings.clone()
+    let speaks = c.speak || typed
+    let scribe = c.recognizer == "elevenlabs" && !typed
+    let service = service_of(c)
+    let lacks_key = (speaks && a.key(service).is_empty()) || (scribe && a.key(.ElevenLabs).is_empty())
+    if lacks_key && !a.keys_read { return .Some(.{ lack: .Keys, reason: "Waiting for this computer's key store." }) }
+    if speaks {
+        if a.key(service).is_empty() { return .Some(.{ lack: .Key, reason: "Paste your ${service.title()} API key to give your words a voice." }) }
+        let id = if service is .ElevenLabs { c.voice_id.clone() } else { c.sixtydb_voice_id.clone() }
+        if id.is_empty() { return .Some(.{ lack: .Voice, reason: "Choose the voice that will say your words." }) }
+        if a.voiceless() && a.voices.empty {
+            return .Some(.{ lack: .Voice, reason: "Your account has no voices yet. Add one on elevenlabs.io, or paste a voice ID." })
+        }
+        if a.voiceless() && a.voices.failed() {
+            return .Some(.{ lack: .Voice, reason: "S4TS couldn't load your voices. Choose the one to speak with." })
+        }
+    }
+    if scribe && a.key(.ElevenLabs).is_empty() {
+        return .Some(.{ lack: .Scribe, reason: "Speech recognition is set to ElevenLabs, which needs an API key." })
+    }
+    if a.voices.refused && (scribe || (speaks && service is .ElevenLabs)) {
+        if a.eleven_kept is .Environment {
+            return .Some(.{ lack: .Fixed, reason: "ElevenLabs didn't accept the API key in ${service.variable()}. Change it there, then start S4TS again." })
+        }
+        return .Some(.{ lack: .Refused, reason: "ElevenLabs didn't accept your API key. Use one that works." })
+    }
+    if c.recognizer == "hex" && !typed && !a.hex {
+        return .Some(.{ lack: .Hex, reason: "Hex isn't installed. Install it, or let something else recognize speech." })
+    }
+    .None
+}
+
+/// Look on the disk now and then. `missing` is asked far too often for that.
+fn App.find_hex(mut a: App) needs { std.sys.Fs } {
+    a.hex = a.control.session.settings.recognizer != "hex" || !a.control.shop.around.hex().is_empty()
+}
+
+/// Whether the voice is still the one that S4TS starts with.
+fn App.built_in(a: App) -> bool {
+    let first = s4ts.voice.first_voice()
+    a.control.session.settings.voice_id == first.id && a.control.session.settings.voice_name == first.name
+}
+
+/// Whether nobody chose the voice: it is the built-in one, or S4TS picked it.
+fn App.unchosen(a: App) -> bool {
+    match a.picked {
+        .Some(id) => !id.is_empty() && (a.built_in() || a.control.session.settings.voice_id == id)
+        .None => a.built_in()
+    }
+}
+
+/// Whether nobody chose a voice, and S4TS couldn't pick one from the account.
+fn App.voiceless(a: App) -> bool {
+    if !(service_of(a.control.session.settings) is .ElevenLabs) || !a.unchosen() { return false }
+    // Few accounts have the built-in voice, but one that S4TS picked was in the list.
+    a.voices.empty || (a.built_in() && (a.voices.failed() || a.voices.refused))
+}
+
+/// The voice in use, whole.
+pub fn App.voice_title(a: App) -> str {
+    let c = a.control.session.settings.clone()
+    let service = service_of(c)
+    // Nothing has been chosen before a service is connected and its voices are known.
+    if a.key(service).is_empty() || a.voiceless() { return NO_VOICE }
+    if service is .SixtyDb { return if c.sixtydb_voice_id.is_empty() { NO_VOICE } else { "60dB voice" } }
+    let (name, _) = s4ts.voice.split_name(c.voice_name)
+    if !name.is_empty() { name } else if !c.voice_id.is_empty() { c.voice_id.clone() } else { NO_VOICE }
+}
+
+/// The same, short enough for a sentence.
+pub fn App.voice_name(a: App) -> str { shortened(a.voice_title(), 24) }
+
+/// The figure on the plate while nothing happens.
+pub fn App.figure(a: App) -> s4ts.look.Figure {
+    if !a.control.session.settings.speak { return s4ts.look.RULED }
+    if a.voice_title() == NO_VOICE { return s4ts.look.LOOSE }
+    s4ts.look.figure(a.control.session.settings.speaker())
+}
+
+/// What the talk key is right now.
+pub struct TalkKey {
+    pub text: str
+    /// The shortcut that does the same.
+    pub keys: str = ""
+    pub live: bool = false
+    pub quiet: bool = false
+}
+
+pub fn App.talk_key(a: App) -> TalkKey {
+    let c = a.control.session.settings.clone()
+    if a.listening() {
+        let hold = c.activation == "hold" && !(a.origin is .Tray)
+        return .{ text: if hold { "Let go to finish" } else if c.speak { "Stop and say it" } else { "Stop" }, live: true }
+    }
+    let busy = a.busy()
+    let missing = a.missing(false) ?? return .{ text: if c.activation == "hold" { "Hold to talk" } else { "Start talking" }, quiet: busy, keys: a.shortcut_text() }
+    let text = match missing.lack {
+        .Keys => if c.activation == "hold" { "Hold to talk" } else { "Start talking" }
+        .Key => "Connect ${service_of(c).title()}"
+        .Voice => "Choose a voice"
+        .Scribe => "Connect ElevenLabs"
+        .Refused => "Replace your API key"
+        .Fixed => "Check your API key"
+        .Hex => "Set up Hex"
+    }
+    // The page to connect has its own main button.
+    let connecting = missing.lack is .Key && a.page is .Voices && a.voices_page() is .Connect
+    .{ text, quiet: busy || connecting || missing.lack is .Keys }
+}
+
+/// The shortcut as this system writes it, or nothing if it doesn't work.
+pub fn App.shortcut_text(a: App) -> str {
+    if !a.shortcut_problem.is_empty() { return "" }
+    let chord = (try s4ts.core.parse_chord(a.control.session.settings.shortcut)).ok() ?? return ""
+    if chord is .Some(c) { c.shown() } else { "" }
+}
+
+/// Lead to the missing step instead of failing. True if something is missing.
+fn App.guide(mut a: App, typed: bool) -> bool needs { Reach } {
+    if a.missing(typed) is .Some(first) {
+        if first.lack is .Hex { a.find_hex() }  // It may have been installed just now.
+        if first.lack is .Refused { a.leave_settings() }  // A better key may already be in its field.
+    }
+    let missing = a.missing(typed) ?? return false
+    let sixty = service_of(a.control.session.settings) is .SixtyDb
+    match missing.lack {
+        .Keys => {}
+        .Hex => a.open_settings(.Recognition)
+        .Scribe => {
+            a.open_settings(.Voice)
+            a.wish(.Focus { field: .Some(.ElevenKey) })
+        }
+        .Key if sixty => {
+            a.open_settings(.Voice)
+            a.wish(.Focus { field: .Some(.SixtyKey) })
+        }
+        .Refused | .Fixed if sixty => {
+            a.open_settings(.Voice)
+            a.wish(.Focus { field: .Some(.ElevenKey) })
+        }
+        .Refused => {
+            a.show(.Voices)
+            a.change_key()
+        }
+        .Fixed => a.show(.Voices)
+        .Key => {
+            a.show(.Voices)
+            a.wish(.Focus { field: .Some(.Connect) })
+        }
+        .Voice => {
+            a.show(.Voices)
+            a.load_voices(true)  // The connection may be back.
+            a.wish(.Focus { field: .Some(if sixty { .Sixty } else { .Search }) })
+        }
+    }
+    a.tell("", false)  // The advice is what is missing, for as long as it is.
+    true
+}
+
+/// What to say above the key when nothing has just happened.
+pub fn App.advice(a: App) -> str {
+    if a.missing(false) is .Some(m) { return if m.lack is .Keys && a.timers.keys > 0 { "" } else { m.reason.clone() } }
+    if !a.control.unheard.is_empty() { return "Your last recording wasn't recognized." }
+    if !a.shortcut_problem.is_empty() { return "The talk shortcut isn't working yet." }
+    let c = a.control.session.settings.clone()
+    if c.speak && s4ts.sound.is_cable(s4ts.sound.device_name(c.output_id)) {
+        if a.lost_cable() { return "${s4ts.sound.device_name(c.output_id)} isn't connected, so nobody can hear you." }
+        return "Your voice goes to the other app, so you won't hear it here."
+    }
+    if a.control.session.history.entries.is_empty() {
+        let end = if c.activation == "hold" { "Let go" } else { "Press again" }
+        return if c.speak { "$end when you're done, and ${a.voice_name()} says it for you." } else { "$end when you're done to see your words." }
+    }
+    ""
+}
+
+/// A link for below the advice: its words, and the section of Settings that it opens.
+pub fn App.offer(a: App) -> Option<(str, Section)> {
+    // Without its shortcut S4TS is half as useful, so that is worth saying beside anything.
+    if !a.advising && a.shortcut_problem.is_empty() { return .None }
+    if !a.control.unheard.is_empty() || a.missing(false) is .Some(_) { return .None }
+    if !a.shortcut_problem.is_empty() { return .Some(("Fix the shortcut", .Shortcut)) }
+    let c = a.control.session.settings.clone()
+    if !c.speak { return .None }
+    if a.lost_cable() { return .Some(("Set up the cable again", .Calls)) }
+    if !a.control.session.history.entries.is_empty() && !s4ts.sound.is_cable(s4ts.sound.device_name(c.output_id)) {
+        return .Some(("Use it in a call or game", .Calls))
+    }
+    .None
+}
+
+/// Say what has just happened, or go back to the advice with a blank text.
+fn App.tell(mut a: App, text: str, error: bool) needs { std.sys.Clock } {
+    a.advising = text.is_empty()
+    a.message = text.clone()
+    a.failed = error && !text.is_empty()
+    a.timers.fade = if text.is_empty() || error { 0 } else { soon(FADES) }
+}
+
+/// The advice is worked out as it is drawn. A message in its place stays.
+fn App.advise(mut a: App) needs { std.sys.Clock } { if a.advising { a.tell("", false) } }
+
+/// The words above the talk key, and whether they are about something wrong.
+pub fn App.status(a: App) -> (str, bool) { if a.advising { (a.advice(), false) } else { (a.message.clone(), a.failed) } }

@@ -1,0 +1,56 @@
+/// Stand-ins for what tests must not touch: the network, the key store, sound and Whisper.
+namespace s4ts.trial
+
+/// What was asked of the web.
+pub service Asked { fn asked() -> Vec<s4ts.system.Request> }
+
+/// One turn of the web: an answer, or none.
+pub enum Turn { Say { status: u32, body: Vec<u8> }, Fall { why: s4ts.system.NoAnswer } }
+
+pub fn say(status: u32, text: str) -> Turn { .Say { status, body: std.bytes.of_str(text) } }
+pub fn give(audio: Vec<u8>) -> Turn { .Say { status: 200, body: audio.clone() } }
+pub fn fall(why: s4ts.system.NoAnswer) -> Turn { .Fall { why } }
+
+/// Takes its turns in order, the last one again and again. A download gives the body of its turn.
+pub layer Script(move turns: Vec<Turn>): s4ts.system.Web, Asked {
+    let log: std.sync.Mutex<Vec<s4ts.system.Request>> = std.sync.Mutex.new(Vec.new<s4ts.system.Request>())
+    fn ask(request: s4ts.system.Request, flag: s4ts.system.Flag) -> s4ts.system.Answer fails { s4ts.system.NoAnswer } {
+        let at = log.with { mut l => l.push(request.clone()); l.len() - 1 }
+        let last = turns.len() - 1
+        match turns[if at < last { at } else { last }] {
+            .Say { status, body } => s4ts.system.Answer { status, body: body.clone() }
+            .Fall { why } => fail why
+        }
+    }
+    fn save(url: str, path: str, size: u64, flag: s4ts.system.Flag) -> u32 fails { s4ts.system.NoAnswer } { fail s4ts.system.NoAnswer.Lost }
+    fn asked() -> Vec<s4ts.system.Request> { log.with { mut l => l.clone() } }
+}
+
+pub fn wav(size: u64) -> Vec<u8> {
+    let audio = std.bytes.of_str("RIFF0000WAVEfmt ")
+    while audio.len() < size { audio.push(0) }
+    audio
+}
+
+pub fn mp3() -> Vec<u8> {
+    let audio: Vec<u8> = [0xFF, 0xFB, 0x90, 0x00]
+    while audio.len() < 100 { audio.push(0) }
+    audio
+}
+
+/// Gives the same file for every download.
+pub layer Depot(move content: Vec<u8>, move turn: Turn): s4ts.system.Web, Asked needs { std.sys.Fs } {
+    let log: std.sync.Mutex<Vec<s4ts.system.Request>> = std.sync.Mutex.new(Vec.new<s4ts.system.Request>())
+    fn ask(request: s4ts.system.Request, flag: s4ts.system.Flag) -> s4ts.system.Answer fails { s4ts.system.NoAnswer } { fail s4ts.system.NoAnswer.Lost }
+    fn save(url: str, path: str, size: u64, flag: s4ts.system.Flag) -> u32 fails { s4ts.system.NoAnswer } {
+        log.with { mut l => l.push(.{ url: url.clone(), most: size }) }
+        match turn {
+            .Say { status, .. } => {
+                std.sys.Fs.write(path, content) ?? ()
+                status
+            }
+            .Fall { why } => fail why
+        }
+    }
+    fn asked() -> Vec<s4ts.system.Request> { log.with { mut l => l.clone() } }
+}

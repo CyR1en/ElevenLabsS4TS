@@ -1,7 +1,37 @@
 Package {
     name: "s4ts"
-    version: "2.0.0"
+    version: "3.0.0"
     entry: "s4ts.main"
-    toolchain: "0.0.23"
-    src: "engine"
+    toolchain: "0.0.28"
+    src: "s4ts"
+    windows: Windows { icon: "assets/s4ts.ico", product: "S4TS", description: "S4TS" }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["s4ts_*"]
+        common: Link {
+            c_sources: ["s4ts/native/common.c", "s4ts/native/sound.c", "s4ts/native/whisper.c"]
+            c_flags: ["-std=c23"]
+        }
+        macos: Link {
+            c_sources: ["s4ts/native/posix.c", "s4ts/native/window_mac.m", "s4ts/native/keys_mac.m", "s4ts/native/web_mac.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "AVFoundation", "Carbon", "CoreAudio", "AudioToolbox", "Security", "UserNotifications"]
+        }
+        linux: Link {
+            c_sources: ["s4ts/native/posix.c", "s4ts/native/desk_linux.c", "s4ts/native/bus_linux.c", "s4ts/native/web_linux.c"]
+            libs: ["dl", "pthread", "m"]
+        }
+        windows: Link {
+            c_sources: ["s4ts/native/desk_win.c", "s4ts/native/web_win.c"]
+            c_flags: ["-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-D_CRT_SECURE_NO_WARNINGS"]
+            libs: ["user32", "gdi32", "shell32", "ole32", "advapi32", "winhttp"]
+        }
+    }
 }

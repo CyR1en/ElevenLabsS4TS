@@ -1,0 +1,177 @@
+namespace s4ts.window
+
+test "a line goes through its stages into history" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        let _ = asked(mut a)
+        assert a.talk_key().text == "Start talking" && a.status().0.starts_with("Press again when you're done, and Ada")
+        a.handle(.Press)
+        assert asked(mut a) == "listen" && a.doing == "Opening the microphone" && a.elapsed() == ""
+        let job = a.control.session.job
+        a.hear(.Listening { job, problem: "" })
+        std.sys.Clock.Test.advance(std.time.seconds(67))
+        assert a.doing == "Listening" && a.elapsed() == "1:07" && a.talk_key().live && a.talk_key().text == "Stop and say it"
+        a.handle(.Release)
+        a.handle(.Press)
+        assert asked(mut a) == "hear" && a.doing == "Finishing the recording"
+        a.hear(.Heard { job, audio: sound(), problem: "" })
+        assert a.doing == "Working out what you said" && a.wait == ""
+        std.sys.Clock.Test.advance(std.time.seconds(8))
+        a.tick()
+        assert a.wait.starts_with("Still working.")
+        a.hear(.Recognized { job, text: "Hello there", problem: "" })
+        assert a.doing == "Giving it to Ada" && a.wait == "" && listed_past(a) == "- | Hello there <Giving it to Ada>"
+        a.hear(.Synthesized { job, audio: sound(), problem: "" })
+        assert a.doing == "Ada is speaking"
+        a.hear(.Played { job, problem: "" })
+        assert !a.busy() && !a.working && listed_past(a) == "- | Hello there*" && a.latest() != 0
+        // Hearing it again costs nothing.
+        let _ = asked(mut a)
+        a.handle(.Listen { id: a.latest() })
+        assert asked(mut a) == "play" && a.replaying
+        a.hear(.Played { job: a.control.session.job, problem: "" })
+        assert !a.busy() && !a.replaying && a.past.lines.len() == 2
+    }
+}
+
+test "what was typed is said, and what is typed meanwhile stays" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        a.type_in(.Lines, "First")
+        a.handle(.SayIt)
+        assert a.busy() && a.fields.lines.text == "First"
+        let job = a.control.session.job
+        a.hear(.Synthesized { job, audio: sound(), problem: "" })
+        a.hear(.Played { job, problem: "" })
+        assert a.fields.lines.text == ""
+        a.type_in(.Lines, "Second")
+        a.handle(.SayIt)
+        a.type_in(.Lines, " and third")
+        a.handle(.SayIt)
+        assert a.wait == UNFINISHED
+        let job = a.control.session.job
+        a.hear(.Synthesized { job, audio: sound(), problem: "" })
+        a.hear(.Played { job, problem: "" })
+        assert a.fields.lines.text == "Second and third"
+        // A line of history comes back to be changed, and undo brings back what was there.
+        a.handle(.Reuse { id: a.latest() })
+        assert a.fields.lines.text == "Second" && a.status().0.starts_with("This replaced what you were typing.")
+        a.handle(.Key { field: .Lines, key: .Char { ch: 'z' }, mods: .{ cmd: true } })
+        assert a.fields.lines.text == "Second and third"
+    }
+}
+
+test "a line that fails is explained, and can be tried again" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        a.handle(.Toggle)
+        let job = a.control.session.job
+        a.hear(.Listening { job, problem: "" })
+        a.handle(.Toggle)
+        a.hear(.Heard { job, audio: sound(), problem: "" })
+        a.hear(.Recognized { job, text: "", problem: "The connection was lost." })
+        assert !a.busy() && a.status() == ("The connection was lost.", true) && !a.control.unheard.is_empty()
+        let _ = asked(mut a)
+        a.handle(.TryAgain)
+        assert asked(mut a) == "recognize" && a.busy()
+        let job = a.control.session.job
+        a.hear(.Recognized { job, text: "Hi", problem: "" })
+        // The words are kept, though nobody said them.
+        a.hear(.Synthesized { job, audio: [], problem: "No credits left." })
+        assert a.status() == ("No credits left.", true) && listed_past(a) == "- | Hi <Stopped before it finished>"
+        a.handle(.Listen { id: a.control.session.history.entries[0].id })
+        assert a.busy() && a.doing == "Giving it to Ada"
+        a.handle(.Escape)
+        assert !a.busy() && a.status() == ("Cancelled", false)
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        a.tick()
+        assert a.advising
+    }
+}
+
+test "the shortcut shows what happens over other apps" {
+    provide { Stand } {
+        let a = ready(.{ delivery: "copy", ..known() }, "key")
+        a.press_shortcut()
+        assert a.overlay.shown && a.overlay.title == "Opening the microphone" && a.overlay.hint == "Esc to cancel"
+        let job = a.control.session.job
+        a.hear(.Listening { job, problem: "" })
+        a.press_shortcut()
+        a.press_shortcut()
+        assert a.overlay.hint == UNFINISHED
+        a.hear(.Heard { job, audio: sound(), problem: "" })
+        a.hear(.Recognized { job, text: "Hello", problem: "" })
+        a.hear(.Synthesized { job, audio: sound(), problem: "" })
+        a.hear(.Played { job, problem: "" })
+        assert a.overlay.title == "Copied" && a.overlay.hint == "" && s4ts.trial.Grip.did().contains("copy Hello")
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        a.tick()
+        assert a.overlay.shown && a.next_tick() == a.timers.overlay
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        a.tick()
+        assert !a.overlay.shown
+        // From the window's own button nothing covers other apps.
+        a.handle(.Toggle)
+        assert a.busy() && !a.overlay.shown
+    }
+}
+
+test "closing leaves S4TS in the tray, and says so once" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        a.tray = true
+        let _ = wishes(mut a)
+        a.handle(.Toggle)
+        a.handle(.Close)
+        assert !a.busy() && !a.shown && wishes(mut a) == "hide, note S4TS is still running"
+        a.raise()
+        a.handle(.Close)
+        assert wishes(mut a) == "raise, hide"
+        a.handle(.Quit)
+        assert a.quitting && wishes(mut a) == "unbind, leave"
+        let b = ready(known(), "key")
+        let _ = wishes(mut b)
+        b.handle(.Close)
+        assert b.quitting && wishes(mut b) == "unbind, leave"
+    }
+}
+
+test "the talk key leads to what is missing" {
+    provide { Stand } {
+        let a = opened(.{ activation: "toggle", recognizer: "elevenlabs" })
+        assert a.talk_key().quiet && a.status() == ("", false)
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        a.tick()
+        assert a.status().0 == "Waiting for this computer's key store."
+        a.hear(.Keys { elevenlabs: .{}, sixtydb: .{} })
+        // A first run starts where the key goes.
+        assert a.page is .Voices && a.voices_page() is .Connect && wishes(mut a) == "focus connect"
+        assert a.talk_key().text == "Connect ElevenLabs" && a.talk_key().quiet
+        a.handle(.Show { page: .History })
+        assert !a.talk_key().quiet && a.voice_title() == NO_VOICE
+        a.handle(.Press)
+        assert !a.busy() && a.page is .Voices && wishes(mut a) == "focus connect"
+        // Only words, but Scribe needs the key as well.
+        a.handle(.TextOnly { on: true })
+        a.handle(.Press)
+        assert a.page is .Settings && a.section is .Voice && wishes(mut a) == "focus eleven key"
+        a.handle(.Set { choice: .Recognizer, value: "whisper" })
+        assert a.missing(false) is .None && a.talk_key().text == "Start talking" && a.status().0 == "Press again when you're done to see your words."
+        // 60dB has its own voice and key.
+        a.handle(.Set { choice: .Provider, value: "sixtydb" })
+        a.handle(.TextOnly { on: false })
+        a.handle(.Press)
+        assert a.page is .Settings && wishes(mut a) == "focus sixty key"
+    }
+}
+
+test "Hex is looked for, but only if it is used" {
+    provide { Stand } {
+        let a = ready(.{ recognizer: "hex", ..known() }, "key")
+        assert !a.hex && a.talk_key().text == "Set up Hex"
+        a.handle(.Press)
+        assert a.page is .Settings && a.section is .Recognition
+        a.handle(.Set { choice: .Recognizer, value: "whisper" })
+        assert a.hex && a.missing(false) is .None
+    }
+}

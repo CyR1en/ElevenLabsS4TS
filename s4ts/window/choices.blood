@@ -1,0 +1,293 @@
+namespace s4ts.window
+
+/// A setting with a few values to choose from.
+@derive(Copy, Eq)
+pub enum Choice { Provider, VoiceModel, Recognizer, WhisperModel, WhisperDevice, ScribeModel, Delivery, Activation, HistoryDays }
+
+/// A setting that is a number.
+@derive(Copy, Eq)
+pub enum Amount { Volume, Stability, Similarity, Speed }
+
+/// A setting that is on or off.
+@derive(Copy, Eq)
+pub enum Turned { Overlay, Tray }
+
+/// One value of a choice, in the settings and for the user.
+pub struct Offer { pub value: str, pub title: str }
+
+pub fn Choice.title(c: Choice) -> str {
+    match c {
+        .Provider => "Voice service"
+        .VoiceModel => "Voice model"
+        .Recognizer => "Understand me with"
+        .WhisperModel => "Whisper model"
+        .WhisperDevice => "Run on"
+        .ScribeModel => "Scribe model"
+        .Delivery => "After speaking"
+        .Activation => "How it works"
+        .HistoryDays => "Keep history for"
+    }
+}
+
+pub fn Choice.options(c: Choice) -> Vec<Offer> {
+    let pairs: Vec<(str, str)> = match c {
+        .Provider => [("elevenlabs", "ElevenLabs"), ("sixtydb", "60dB")]
+        .VoiceModel => [
+            ("eleven_flash_v2_5", "Flash v2.5, fastest"), ("eleven_multilingual_v2", "Multilingual v2"), ("eleven_v3", "Eleven v3")
+            ("eleven_v4", "Eleven v4"), ("eleven_v4_turbo", "Eleven v4 Turbo")
+        ]
+        .Recognizer => [("whisper", "Whisper, on this computer"), ("hex", "Hex, on this computer"), ("elevenlabs", "ElevenLabs Scribe, online")]
+        .WhisperModel => [
+            ("tiny", "Tiny, fastest"), ("base", "Base"), ("small", "Small"), ("medium", "Medium"), ("large-v3", "Large v3, most accurate"), ("turbo", "Turbo")
+        ]
+        .WhisperDevice => [("cpu", "Processor"), if std.os.target() is .MacOs { ("mps", "Apple GPU (experimental)") } else { ("cuda", "NVIDIA GPU") }]
+        .ScribeModel => [("scribe_v3", "Scribe v3"), ("scribe_v2", "Scribe v2")]
+        .Delivery => [("none", "Do nothing"), ("copy", "Copy the text"), ("paste", "Paste the text at the cursor")]
+        .Activation => [("hold", "Hold to talk"), ("toggle", "Press to start and stop")]
+        .HistoryDays => [("0", "Until I quit"), ("1", "24 hours"), ("7", "7 days"), ("30", "30 days")]
+    }
+    let out: Vec<Offer> = []
+    for (value, title) in pairs { out.push(.{ value: value.clone(), title: title.clone() }) }
+    out
+}
+
+pub fn Choice.of(c: Choice, s: s4ts.core.Settings) -> str {
+    match c {
+        .Provider => s.provider.clone()
+        .VoiceModel => s.tts_model.clone()
+        .Recognizer => s.recognizer.clone()
+        .WhisperModel => s.whisper_model.clone()
+        .WhisperDevice => s.whisper_device.clone()
+        .ScribeModel => s.scribe_model.clone()
+        .Delivery => s.delivery.clone()
+        .Activation => s.activation.clone()
+        .HistoryDays => "${s.history_days}"
+    }
+}
+
+pub fn Choice.put(c: Choice, mut s: s4ts.core.Settings, value: str) {
+    let value = value.clone()
+    match c {
+        .Provider => s.provider = value
+        .VoiceModel => s.tts_model = value
+        .Recognizer => s.recognizer = value
+        .WhisperModel => s.whisper_model = value
+        .WhisperDevice => s.whisper_device = value
+        .ScribeModel => s.scribe_model = value
+        .Delivery => s.delivery = value
+        .Activation => s.activation = value
+        .HistoryDays => s.history_days = std.text.parse_u64(value) ?? s.history_days
+    }
+}
+
+/// The words for a value. One that S4TS doesn't offer here can come from another computer.
+pub fn Choice.shown(c: Choice, value: str) -> str {
+    for one in c.options() { if one.value == value { return one.title.clone() } }
+    "$value (unavailable)"
+}
+
+pub fn Amount.of(a: Amount, s: s4ts.core.Settings) -> f64 {
+    match a {
+        .Volume => s.volume
+        .Stability => s.stability
+        .Similarity => s.similarity
+        .Speed => s.speed
+    }
+}
+
+pub fn Amount.put(a: Amount, mut s: s4ts.core.Settings, value: f64) {
+    match a {
+        .Volume => s.volume = value
+        .Stability => s.stability = value
+        .Similarity => s.similarity = value
+        .Speed => s.speed = value
+    }
+}
+
+/// The least and the most, in hundredths.
+pub fn Amount.range(a: Amount) -> (f64, f64) { if a is .Speed { (70.0, 120.0) } else { (0.0, 100.0) } }
+
+/// The nearest value that the slider has, for a share of its way.
+pub fn Amount.at(a: Amount, share: f32) -> f64 {
+    let (low, high) = a.range()
+    (low + (high - low) * ui.clamp01(share).to_f64()).round() / 100.0
+}
+
+/// So many steps further, which are hundredths.
+pub fn Amount.moved(a: Amount, value: f64, by: f64) -> f64 {
+    let (low, high) = a.range()
+    std.f64.min(high, std.f64.max(low, (value * 100.0).round() + by)) / 100.0
+}
+
+/// How far along the slider a value is.
+pub fn Amount.share(a: Amount, value: f64) -> f32 {
+    let (low, high) = a.range()
+    ui.clamp01(((value * 100.0 - low) / (high - low)).to_f32())
+}
+
+pub fn Amount.shown(a: Amount, value: f64) -> str {
+    let hundredths = (value * 100.0).round().to_u64()
+    if !(a is .Speed) { return "$hundredths%" }
+    let rest = hundredths % 100
+    "${hundredths / 100}.${if rest < 10 { "0" } else { "" }}$rest×"
+}
+
+pub fn Turned.of(t: Turned, s: s4ts.core.Settings) -> bool { if t is .Overlay { s.overlay } else { s.tray } }
+pub fn Turned.put(t: Turned, mut s: s4ts.core.Settings, on: bool) { if t is .Overlay { s.overlay = on } else { s.tray = on } }
+
+// Settings that someone is still changing
+
+/// Why some settings are not saved. A blank one is fine.
+@derive(Eq)
+pub struct Refused {
+    pub shortcut: str = ""
+    pub hex_model: str = ""
+    pub language: str = ""
+    pub vocabulary: str = ""
+    pub replacements: str = ""
+}
+
+/// The edits `e` on top of what is saved now, `n`, where `b` is what was saved when they were made.
+pub fn merged(e: s4ts.core.Settings, b: s4ts.core.Settings, n: s4ts.core.Settings) -> s4ts.core.Settings {
+    s4ts.core.Settings {
+        recognizer: pick(e.recognizer, b.recognizer, n.recognizer)
+        whisper_model: pick(e.whisper_model, b.whisper_model, n.whisper_model)
+        whisper_device: pick(e.whisper_device, b.whisper_device, n.whisper_device)
+        hex_model: pick(e.hex_model, b.hex_model, n.hex_model)
+        scribe_model: pick(e.scribe_model, b.scribe_model, n.scribe_model)
+        language: pick(e.language, b.language, n.language)
+        vocabulary: pick(e.vocabulary, b.vocabulary, n.vocabulary)
+        replacements: pick(e.replacements, b.replacements, n.replacements)
+        provider: pick(e.provider, b.provider, n.provider)
+        tts_model: pick(e.tts_model, b.tts_model, n.tts_model)
+        stability: pick(e.stability, b.stability, n.stability)
+        similarity: pick(e.similarity, b.similarity, n.similarity)
+        speed: pick(e.speed, b.speed, n.speed)
+        delivery: pick(e.delivery, b.delivery, n.delivery)
+        volume: pick(e.volume, b.volume, n.volume)
+        shortcut: pick(e.shortcut, b.shortcut, n.shortcut)
+        activation: pick(e.activation, b.activation, n.activation)
+        overlay: pick(e.overlay, b.overlay, n.overlay)
+        tray: pick(e.tray, b.tray, n.tray)
+        history_days: pick(e.history_days, b.history_days, n.history_days)
+        // The page for settings doesn't change these.
+        voice_id: n.voice_id.clone()
+        voice_name: n.voice_name.clone()
+        sixtydb_voice_id: n.sixtydb_voice_id.clone()
+        speak: n.speak
+        input_id: n.input_id.clone()
+        output_id: n.output_id.clone()
+    }
+}
+
+priv fn pick<T: std.Eq + std.Clone>(edit: T, before: T, now: T) -> T { if edit == before { now.clone() } else { edit.clone() } }
+
+priv fn usable(now: s4ts.core.Settings, wanted: s4ts.core.Settings) fails { s4ts.core.Trouble } {
+    if wanted.shortcut != now.shortcut { let _ = s4ts.core.parse_chord(wanted.shortcut)? }
+    wanted.validate()?
+}
+
+/// Why settings can't be used. Blank if they can.
+priv fn refusal(now: s4ts.core.Settings, wanted: s4ts.core.Settings) -> str {
+    try { usable(now, wanted)?; "" } catch { s4ts.core.Trouble { message } => message.replace("vocabulary term", "line") }
+}
+
+/// Split settings into those that can be used and the others, with what is wrong with these.
+/// `odd` are the lines of "Always change" that are no rules.
+pub fn sorted(now: s4ts.core.Settings, wanted: s4ts.core.Settings, odd: Vec<str>) -> (s4ts.core.Settings, Refused) {
+    if odd.is_empty() && refusal(now, wanted).is_empty() { return (wanted.clone(), Refused {}) }
+    // One bad value makes all of them unusable, so they are tried one by one. What the lists allow
+    // depends on the others.
+    let good = s4ts.core.Settings { shortcut: now.shortcut.clone(), hex_model: now.hex_model.clone(), language: now.language.clone(), vocabulary: [], replacements: [], ..wanted.clone() }
+    let refused = Refused {}
+    if !refusal(now, good).is_empty() { good = s4ts.core.Settings { vocabulary: [], replacements: [], ..now.clone() } }
+    let next = s4ts.core.Settings { shortcut: wanted.shortcut.clone(), ..good.clone() }
+    refused.shortcut = refusal(now, next)
+    if refused.shortcut.is_empty() { good = next.clone() }
+    next = s4ts.core.Settings { hex_model: wanted.hex_model.clone(), ..good.clone() }
+    refused.hex_model = refusal(now, next)
+    if refused.hex_model.is_empty() { good = next.clone() }
+    next = s4ts.core.Settings { language: wanted.language.clone(), ..good.clone() }
+    refused.language = refusal(now, next)
+    if refused.language.is_empty() { good = next.clone() }
+
+    let bad: Vec<(str, str)> = []
+    for term in wanted.vocabulary {
+        good.vocabulary.push(term.clone())
+        let why = refusal(now, good)
+        if !why.is_empty() {
+            let _ = good.vocabulary.pop() ?? ""
+            bad.push((term.clone(), why))
+        }
+    }
+    refused.vocabulary = summed(bad)
+    bad = []
+    for line in odd { bad.push((line.clone(), "Write it as: heard => said")) }
+    for rule in wanted.replacements {
+        good.replacements.push(rule.clone())
+        let why = refusal(now, good)
+        if !why.is_empty() {
+            let _ = good.replacements.pop() ?? rule.clone()
+            bad.push((rule.phrase.clone(), why))
+        }
+    }
+    refused.replacements = summed(bad)
+    (good, refused)
+}
+
+priv fn summed(bad: Vec<(str, str)>) -> str {
+    if bad.is_empty() { return "" }
+    let (line, why) = bad[0]
+    let more = if bad.len() > 1 { " and ${bad.len() - 1} more" } else { "" }
+    "“${shortened(line, 32)}”$more. $why"
+}
+
+/// The start of a text, with an ellipsis if there is more.
+pub fn shortened(text: str, most: u64) -> str {
+    if std.text.char_count(text) <= most { text.clone() } else { "${s4ts.core.beginning(text, most - 1).trim_end()}…" }
+}
+
+/// The lines of a list, each once.
+pub fn read_terms(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let term = line.trim()
+        if !term.is_empty() && !out.contains(term) { out.push(term) }
+    }
+    out
+}
+
+/// The rules in "Always change", and the lines that are none.
+pub fn read_rules(text: str) -> (Vec<s4ts.core.Replacement>, Vec<str>) {
+    let rules: Vec<s4ts.core.Replacement> = []
+    let odd: Vec<str> = []
+    for line in text.split("\n") {
+        let line = line.trim()
+        if line.is_empty() { continue }
+        let at = std.text.find(line, "=>") ?? 0
+        let phrase = line[0..at].trim()
+        if phrase.is_empty() { odd.push(line) } else { rules.push(.{ phrase, replacement: line[at + 2..line.len()].trim() }) }
+    }
+    (rules, odd)
+}
+
+pub fn write_rules(rules: Vec<s4ts.core.Replacement>) -> str {
+    let lines: Vec<str> = []
+    for r in rules { lines.push("${r.phrase} => ${r.replacement}") }
+    std.text.join(lines, "\n")
+}
+
+/// "A", "A and B" or "A, B and C".
+pub fn listed(names: Vec<str>) -> str {
+    if names.len() < 2 { return if names.is_empty() { "" } else { names[0].clone() } }
+    "${std.text.join(names.slice(0, names.len() - 1), ", ")} and ${names[names.len() - 1]}"
+}
+
+pub fn lines_of(count: u64) -> str { if count == 1 { "1 line" } else { "$count lines" } }
+
+/// The size of a download, in the units that computers and websites show.
+pub fn size_of(bytes: u64) -> str {
+    let tenths = (bytes + 50000000) / 100000000
+    if bytes >= 1000000000 { return "${tenths / 10}.${tenths % 10} GB" }
+    "${(bytes + 500000) / 1000000} MB"
+}

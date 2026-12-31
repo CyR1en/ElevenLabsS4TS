@@ -1,0 +1,19 @@
+namespace s4ts.work
+
+test "what comes with the program is found beside it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, s4ts.system.Native } {
+        std.sys.Env.TestControl.set("HOME", "/home/ada")
+        let here = std.path.parent(s4ts.system.take_text(s4ts.system.Native.program())) ?? ""
+        assert std.path.is_abs(here)
+        let above = std.path.parent(here) ?? ""
+        let bare = Places.find("/root")
+        assert bare.root == "/root" && bare.models.starts_with("/home/ada/") && bare.models.ends_with("S4TS/models")
+        std.sys.Fs.make_dir_all("$here/fonts")?
+        std.sys.Fs.write("$here/fonts/MonaSans-Regular.ttf", [1])?
+        assert Places.find("/root").fonts == "$here/fonts"
+        // An app's own folder comes first.
+        std.sys.Fs.make_dir_all("$above/Resources/fonts")?
+        std.sys.Fs.write("$above/Resources/fonts/MonaSans-Regular.ttf", [1])?
+        assert Places.find("/root").fonts == "$above/Resources/fonts"
+    }
+}

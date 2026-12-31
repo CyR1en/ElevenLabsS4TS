@@ -1,0 +1,50 @@
+/// 60dB: https://docs.60db.ai/api-reference/tts/text-to-speech
+namespace s4ts.voice
+
+/// The one that 60dB's documentation uses.
+pub const SIXTYDB_VOICE: str = "fbb75ed2-975a-40c7-9e06-38e30524a9a1"
+// The audio comes twice, as WAV and as raw samples, in about 128 kB per second of speech.
+const MOST_SIXTYDB: u64 = 134217728
+
+/// The text as speech, in a WAV file. A blank voice means the one in 60dB's documentation.
+pub fn synthesize_sixtydb(key: str, text: str, voice: str, flag: s4ts.system.Flag) -> Vec<u8> needs { s4ts.system.Web } fails { s4ts.core.Trouble } {
+    let key = key.trim()
+    let text = text.trim()
+    let voice = voice.trim()
+    if !is_key(key) { fail trouble("Enter a valid 60db API key.") }
+    if text.is_empty() { fail trouble("There is no text to speak.") }
+    if std.text.char_count(text) > s4ts.core.MOST_TEXT { fail trouble("60db accepts at most 5000 characters.") }
+    if voice.is_empty() { voice = SIXTYDB_VOICE }
+    let body = "{\"text\":${std.json.encode(text)},\"voice_id\":${std.json.encode(voice)},\"audio_config\":{\"audio_encoding\":\"LINEAR16\",\"sample_rate_hertz\":24000},\"timestamp_type\":\"NONE\",\"audio_enhance\":false}"
+    // Nothing arrives until the speech is finished, so the server may say nothing for long.
+    let request = s4ts.system.Request {
+        url: "https://api.60db.ai/tts-synthesize"
+        headers: ["Authorization: Bearer $key", "Content-Type: application/json"]
+        body: std.bytes.of_str(body)
+        quiet: 120
+        most: MOST_SIXTYDB
+    }
+    let answer = try { s4ts.system.Web.ask(request, flag)? } catch {
+        s4ts.system.NoAnswer.Offline => fail trouble("Could not connect to 60db. Check your internet connection.")
+        s4ts.system.NoAnswer.TimedOut => fail trouble("60db took too long to respond. The request may still be billed.")
+        s4ts.system.NoAnswer.TooBig => fail trouble("60db returned more audio than expected.")
+        _ => fail trouble("The connection to 60db was lost. The request may still be billed.")
+    }
+    match answer.status {
+        200 => {}
+        400 | 422 => fail trouble("60db rejected the request. Check the voice ID and text.")
+        401 => fail trouble("60db rejected the API key.")
+        402 => fail trouble("Your 60db account is out of credits.")
+        403 => fail trouble("This 60db API key is not allowed to use text-to-speech.")
+        404 => fail trouble("60db could not find that voice. Check the voice ID.")
+        413 => fail trouble("The text is too long for 60db.")
+        429 => fail trouble("60db is rate limiting requests. Wait a moment and try again.")
+        status => fail trouble("60db is unavailable (HTTP $status). Try again later.")
+    }
+    let nothing = "60db did not return any playable audio."
+    let cursor = std.json.Cursor.new(answer.body)
+    let coded = try { cursor.field("audio_base64")?.as_str()? } catch { _ => fail trouble(nothing) }
+    let audio = std.enc.base64_decode_vec(coded, .Standard) catch { _ => fail trouble(nothing) }
+    if audio.len() <= 44 || !is_wav(audio) { fail trouble(nothing) }
+    audio
+}

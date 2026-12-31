@@ -1,0 +1,455 @@
+/// The program as it runs: its window, the workers, and everything around them.
+namespace s4ts.window
+
+/// How to open the window. A test does it without disturbing anyone.
+pub struct Opening {
+    pub places: s4ts.work.Places
+    /// Whether to use the shortcut and the tray.
+    pub integrations: bool = true
+    /// Stay below all other windows.
+    pub quiet: bool = false
+    /// What to do in the window by itself. See `Stage.rehearse`.
+    pub steps: Vec<str> = []
+}
+
+/// Everything that the program needs from the computer.
+pub layer Outside = { Reach, s4ts.system.Desk, s4ts.system.Web.Live, s4ts.system.Sound.Live, s4ts.system.Whisper.Live, ui.WindowHost, ui.desktop.Host.Live, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.tasks.PoolTasks }
+
+/// How many workers do what takes time. One more has the microphone.
+const WORKERS: u64 = 8
+
+/// Something to do in the window once it has been drawn so many times.
+priv struct Aim { what: Goal, after: u64, tries: u64 = 8 }
+
+priv enum Goal {
+    Focus { id: ui.Id }
+    /// To the end, or so many points down.
+    Scroll { to: Option<f32> }
+    Reveal { row: u64 }
+}
+
+/// What the loop knows of the system, so that it only says what changes.
+priv struct Around {
+    integrations: bool
+    quiet: bool
+    placed: bool = false
+    aims: Vec<Aim> = []
+    /// The handle of the window with the words, once it has its glass.
+    over: u64 = 0
+    over_shown: bool = false
+    /// The free area of the display that they go to, and whether it counts from the top.
+    area: ui.Rect = ui.Rect.zero()
+    down: bool = false
+    tray_asked: bool = false
+    tray_menu: str = ""
+    left: bool = false
+    steps: Vec<str> = []
+    next_step: u64 = 0
+}
+
+/// Open the window, and stay until S4TS ends. False if there can be no window.
+pub fn run(opening: Opening) -> bool needs { Reach, s4ts.system.Desk, s4ts.system.Web, s4ts.system.Sound, s4ts.system.Whisper, ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let loaded = s4ts.store.load_settings(opening.places.root)
+    let shop = s4ts.work.Shop { places: opening.places.clone(), around: s4ts.ears.Surroundings.new() }
+    let environment = s4ts.work.KeyRing { elevenlabs: s4ts.store.environment_key(.ElevenLabs), sixtydb: s4ts.store.environment_key(.SixtyDb) }
+    let a = App.new(shop, loaded.settings, environment)
+    a.integrations = opening.integrations
+    a.shown = false
+    let s = Stage.new(move a)
+    let jobs = std.sync.Channel.unbounded<s4ts.work.Job>()
+    let microphone = std.sync.Channel.unbounded<s4ts.work.Job>()
+    let done = std.sync.Channel.unbounded<s4ts.work.Outcome>()
+    let turns = s4ts.work.Turns.new()
+    let opened = false
+    scope {
+        let team = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        team.push_linear(fork { s4ts.work.toil(microphone, done, shop, turns) })
+        for _ in 0..WORKERS { team.push_linear(fork { s4ts.work.toil(jobs, done, shop, turns) }) }
+        opened = s.live(opening, loaded.problem, jobs, microphone, done)
+        microphone.close()
+        jobs.close()
+        // A driver can hang, and a download goes on for minutes. Nobody waits for them.
+        s4ts.system.Desk.instance_end()
+        if opened { s4ts.system.Native.leave(0) }
+        team.drain_with { move one => one.join_ok() }
+    }
+    s4ts.work.Turns.over(move turns)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move microphone)
+    std.sync.Channel.release(move done)
+    opened
+}
+
+fn Stage.live(mut s: Stage, opening: Opening, problem: str, jobs: std.sync.Channel<s4ts.work.Job>, microphone: std.sync.Channel<s4ts.work.Job>, done: std.sync.Channel<s4ts.work.Outcome>) -> bool needs { Reach, s4ts.system.Desk, ui.WindowHost, ui.desktop.Host, std.sys.Stdio } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(3600000)
+    s4ts.window.fonts(mut r, opening.places.fonts)
+    let x = Around { integrations: opening.integrations, quiet: opening.quiet, steps: opening.steps.clone() }
+    s.app.start(problem)
+    while r.next(mut s
+        { s, mut sh => declare(s, mut sh) }
+        { id, s, mut v => if id is .Main { draw_window(s.app, s.art, mut v) } else { draw_over(s.app, s.art, mut v) } }
+        { mut s, move msg, _ => s.inbox.push(move msg) }) {
+        if r.has_open_error(.Main) { return false }
+        s.turn(mut x, mut r, jobs, microphone, done)
+        if x.left { break }
+    }
+    true
+}
+
+/// One turn: deal with what happened, and get ready for the next frame.
+priv fn Stage.turn(mut s: Stage, mut x: Around, mut r: ui.app.Runner<Win, Msg>, jobs: std.sync.Channel<s4ts.work.Job>, microphone: std.sync.Channel<s4ts.work.Job>, done: std.sync.Channel<s4ts.work.Outcome>) needs { Reach, s4ts.system.Desk, ui.WindowHost, ui.desktop.Host, std.sys.Stdio } {
+    let changed = false
+    let frame = false
+    if !x.steps.is_empty() && std.sys.Clock.now() >= x.next_step {
+        x.next_step = std.sys.Clock.now() + s.rehearse(mut r, x.steps.remove(0) ?? "") * 1000000
+        changed = true
+    }
+    if !x.placed && r.window_handle(.Main) != 0 { s.open_window(mut x, mut r) }
+    s.aim(mut x, mut r)
+
+    while !s.inbox.is_empty() {
+        let msg = s.inbox.remove(0) ?? break
+        if msg is .Frame { frame = true } else { s.app.handle(move msg) }
+        changed = true
+    }
+    loop {
+        let event = s4ts.system.Desk.next_event()
+        if event == 0 { break }
+        s.happened(mut r, event)
+        changed = true
+    }
+    let came: Vec<s4ts.work.Outcome> = []
+    let _ = done.drain(mut came)
+    while !came.is_empty() {
+        s.app.hear(came.remove(0) ?? break)
+        changed = true
+    }
+    if s.app.let_go() { changed = true }
+    if s.app.next_tick() > 0 && s.app.next_tick() <= std.sys.Clock.now() { changed = true }
+    s.app.tick()
+    while !s.app.wishes.is_empty() && !x.left {
+        let wish = s.app.wishes.remove(0) ?? break
+        s.grant(mut x, mut r, move wish)
+        changed = true
+    }
+    while !s.app.control.microphone_jobs.is_empty() { let _ = microphone.try_send(s.app.control.microphone_jobs.remove(0) ?? break) }
+    while !s.app.control.jobs.is_empty() { let _ = jobs.try_send(s.app.control.jobs.remove(0) ?? break) }
+    if x.left { return }
+
+    let a_time = s.app.elapsed()
+    s.app.time = a_time
+    s.app.prefs.model = s.app.whisper_state()
+    if frame {
+        let loud = if s.app.listening() && s.app.started > 0 { s4ts.system.Native.microphone_level() } else { s.app.control.loudness() }
+        s.app.plate.advance(loud, s.app.still)
+        s.app.small.advance(loud, s.app.still)
+    }
+    s.moving = s.app.shown && s.app.plate.moving || s.app.overlay.shown && s.app.small.moving
+    s.tend_tray(mut x)
+    if s.after(mut r) || !x.aims.is_empty() {
+        changed = true
+        r.wake_now()
+    }
+    s.place_over(mut x, mut r)
+    if changed { r.invalidate_all() }
+    let next = s.app.next_tick()
+    if !x.steps.is_empty() && (next == 0 || x.next_step < next) { next = x.next_step }
+    let now = std.sys.Clock.now()
+    s.wake = if next == 0 { 0 } else { r.now_ns() + (if next > now { next - now } else { 0 }) }
+}
+
+// The window
+
+/// Put the window where it was, in the looks of the system, and show it.
+priv fn Stage.open_window(mut s: Stage, mut x: Around, mut r: ui.app.Runner<Win, Msg>) needs { Reach, s4ts.system.Desk, ui.WindowHost, std.sys.Stdio } {
+    x.placed = true
+    let host = r.window_handle(.Main)
+    s.app.host = host
+    s4ts.system.Desk.wake_window(host)
+    if x.quiet { std.sys.Stdio.eprintln("window ${s4ts.system.Desk.window_quiet(host)}") }
+    let left = read_place(s4ts.store.read_note(s.app.root(), "window.json") ?? "")
+    let at = fit(left.area, displays())
+    s4ts.system.Desk.window_move(host, at.left, at.top, at.width, at.height, left.zoomed)
+    s.dress(mut r)
+    s4ts.system.Desk.look_watch()
+    s.app.shown = true
+    if !x.quiet { s4ts.system.Desk.window_show(host) }
+}
+
+priv fn displays() -> Vec<Area> needs { s4ts.system.Desk } {
+    let room: [i32; 64] = [0; 64]
+    let count = s4ts.system.Desk.displays(mut room)
+    let out: Vec<Area> = []
+    for i in 0..count { out.push(.{ left: room[4 * i], top: room[4 * i + 1], width: room[4 * i + 2], height: room[4 * i + 3] }) }
+    out
+}
+
+priv fn glass(dark: bool, radius: f32) -> ui.GlassKnobs {
+    .{ glass_opacity: 1.0, frost_opacity: 0.0, tint_alpha: 0.0, corner_radius: radius, tint_rgb: 0, style: .Regular, appearance: if dark { ui.GlassAppearance.Dark } else { ui.GlassAppearance.Light } }
+}
+
+/// Take on the looks of the system: light or dark, how much moves, and whether the glass is clear.
+priv fn Stage.dress(mut s: Stage, mut r: ui.app.Runner<Win, Msg>) needs { s4ts.system.Desk, ui.WindowHost } {
+    let bits = s4ts.system.Desk.look()
+    let dark = (bits & 1) != 0
+    s.app.still = (bits & 2) != 0
+    let solid = (bits & 4) != 0
+    let clear = false
+    let _ = r.with_window(.Main) { mut w => clear = w.set_glass(if solid { ui.GlassKnobs.off() } else { glass(dark, s4ts.look.SHELL) }) && !solid }
+    let _ = r.with_window(.Over) { mut w => { let _ = w.set_glass(if solid { ui.GlassKnobs.off() } else { glass(dark, OVER / 2.0) }) } }
+    s.app.clear = clear
+    s.app.look = .{ clear, ..if dark { s4ts.look.BLACK } else { s4ts.look.SILVER } }
+    let _ = s4ts.system.Desk.window_dress(s.app.host, clear, dark)
+}
+
+/// Give a part of the window the keys, or scroll to it.
+priv fn Stage.aim(mut s: Stage, mut x: Around, mut r: ui.app.Runner<Win, Msg>) needs { ui.WindowHost } {
+    let due: Vec<Aim> = []
+    let later: Vec<Aim> = []
+    while !x.aims.is_empty() {
+        let aim = x.aims.remove(0) ?? break
+        if aim.after > 0 { later.push(.{ after: aim.after - 1, ..aim }) } else { due.push(move aim) }
+    }
+    for aim in due {
+        match aim.what {
+            .Focus { id } => {
+                if id.is_none() || s.is_drawn(mut r, id) {
+                    let _ = r.send(mut s, .Main, Msg.Nothing) { mut s, move msg, mut cmds => if msg is .Nothing { cmds.focus(id) } else { s.inbox.push(move msg) } }
+                } else if aim.tries > 0 { later.push(.{ tries: aim.tries - 1, ..aim.clone() }) }
+            }
+            .Scroll { to } => s.scroll(mut r, to, 0.0)
+            .Reveal { row } => s.scroll(mut r, .Some(VOICE * row.to_f32()), VOICE)
+        }
+    }
+    x.aims = later
+}
+
+priv fn Stage.is_drawn(s: Stage, mut r: ui.app.Runner<Win, Msg>, id: ui.Id) -> bool {
+    let at = r.find_slot(.Main) ?? return false
+    let leased = r.take_slot(at)
+    let found = false
+    if move leased is .Some(lw) {
+        defer r.restore_slot(at, move lw)
+        found = lw.session.scene.rect_of(id) is .Some(_)
+    }
+    found
+}
+
+/// Scroll the list of the page. With a height, only until that much is seen.
+priv fn Stage.scroll(s: Stage, mut r: ui.app.Runner<Win, Msg>, to: Option<f32>, height: f32) {
+    let now = r.now_ns()
+    let at = r.find_slot(.Main) ?? return
+    let leased = r.take_slot(at)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(at, move lw)
+        let list = s.app.list_id()
+        if lw.session.scene.scroll_range_of(list) is .Some(range) {
+            let y = lw.session.scene.scroll_of(list)
+            let goal = to ?? range.most
+            if height > 0.0 { goal = if goal < y { goal } else if goal + height > y + range.height { goal + height - range.height } else { y } }
+            let _ = lw.session.scene.eph.scroll_by(list, goal - y, range.most, now)
+        }
+    }
+}
+
+/// Show the words over other apps on the display with the pointer, above its lower edge.
+priv fn Stage.place_over(mut s: Stage, mut x: Around, mut r: ui.app.Runner<Win, Msg>) needs { ui.WindowHost, s4ts.system.Desk, std.sys.Stdio } {
+    let shown = s.app.overlay.shown
+    if shown && !x.over_shown {
+        let found: Option<ui.DisplayMetrics> = .None
+        let _ = r.with_window(.Main) { mut w => found = w.display_at_pointer() }
+        if found is .Some(d) {
+            x.area = d.visible_rect()
+            x.down = d.top_left_origin()
+        }
+    }
+    x.over_shown = shown
+    if shown && x.area.w > 0.0 {
+        let across = std.f32.round(x.area.x + (x.area.w - s.app.overlay.wide) / 2.0)
+        s.over = .Some(ui.app.Point.new(across, if x.down { x.area.y + x.area.h - OVER - 36.0 } else { x.area.y + 36.0 }))
+    }
+    let handle = r.window_handle(.Over)
+    if handle != 0 && handle != x.over {
+        if x.quiet { std.sys.Stdio.eprintln("over ${s4ts.system.Desk.window_quiet(handle)}") }
+        let dark = s.app.look.dark
+        if s.app.clear { let _ = r.with_window(.Over) { mut w => { let _ = w.set_glass(glass(dark, OVER / 2.0)) } } }
+    }
+    x.over = handle
+}
+
+// What the system says
+
+/// Something happened outside of the window. The numbers are those in s4ts.h.
+fn Stage.happened(mut s: Stage, mut r: ui.app.Runner<Win, Msg>, event: u64) needs { Reach, s4ts.system.Desk, ui.WindowHost } {
+    let which = (event >> 32).to_u32()
+    match event & 0xFFFFFFFF {
+        1 => s.app.press_shortcut()
+        2 => s.app.ask(.Release { origin: .Shortcut })
+        3 => s.app.cancel()
+        4 => s.app.binding_failed("The global shortcut stopped working. Set it again. $BUTTON")
+        5 => s.app.raise()
+        6 => s.app.chosen_in_tray(which)
+        7 => s.dress(mut r)
+        8 => if s.app.focus == .Some(.Bind) { if s4ts.core.pressed_chord(which) is .Some(c) { s.app.bound(.Some(c.clone())) } }
+        9 => if s.on_empty_glass(mut r, (which & 0xFFFF).to_f32()) { s.app.handle(.Grab) }
+        10 => {
+            let path = s4ts.system.take_text(s4ts.system.Desk.chosen_file())
+            let wish = s.choosing.take()
+            if path == "?" { s.app.tell("This desktop has no dialog to choose files. Install xdg-desktop-portal or zenity.", true) } else if wish is .Some(w) && !path.is_empty() { s.chose(w, path) }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the pointer went down where the glass has nothing to press. On the panel, that is nothing
+/// to move the window by.
+priv fn Stage.on_empty_glass(s: Stage, mut r: ui.app.Runner<Win, Msg>, across: f32) -> bool {
+    if across >= COLUMN || s.app.menu is .Some(_) || s.app.question is .Some(_) { return false }
+    let at = r.find_slot(.Main) ?? return false
+    let leased = r.take_slot(at)
+    let empty = false
+    if move leased is .Some(lw) {
+        defer r.restore_slot(at, move lw)
+        empty = lw.session.scene.pressed().is_none() && lw.session.scene.hovered().is_none()
+    }
+    empty
+}
+
+const BUTTON: str = "You can still talk with the button in S4TS."
+
+/// Why the shortcut doesn't work, from the number that the system's function gave.
+fn shortcut_trouble(code: i32, key: str) -> str {
+    match code {
+        1 => "For global shortcuts, allow Input Monitoring in macOS Privacy & Security, then reopen S4TS. $BUTTON"
+        2 => "Your keyboard layout has no $key key. Choose another shortcut."
+        3 => "Another app is using that shortcut. Choose a different one. $BUTTON"
+        5 => "Wayland doesn't allow global shortcuts. Sign in to an X11 session. $BUTTON"
+        _ => "Global shortcuts and paste aren't available on this system. The buttons in S4TS still work."
+    }
+}
+
+// The tray
+
+priv fn flag(on: bool) -> str { if on { "1" } else { "0" } }
+
+/// The menu in the tray, one line for each entry: its number, whether it can be chosen, its words.
+fn App.tray_entries(a: App) -> str {
+    let busy = a.busy()
+    "1\t1\tOpen S4TS\n2\t${flag(!busy || a.listening())}\t${if a.listening() { "Stop talking" } else { "Start talking" }}\n3\t${flag(busy)}\tCancel\n4\t${flag(!busy && a.latest() != 0)}\tPlay last line again\n\n5\t1\tSettings…\n6\t1\tQuit S4TS"
+}
+
+fn App.chosen_in_tray(mut a: App, entry: u32) needs { Reach } {
+    match entry {
+        1 => a.raise()
+        2 => a.toggle(.Tray)
+        3 => a.cancel()
+        4 => if a.question is .None { a.listen_again(a.latest()) }
+        5 => a.handle(.Preferences)
+        6 => a.leave()
+        _ => {}
+    }
+}
+
+/// Show or hide the icon in the tray, and keep its menu up to date.
+priv fn Stage.tend_tray(mut s: Stage, mut x: Around) needs { s4ts.system.Desk } {
+    let wanted = x.integrations && s.app.control.session.settings.tray
+    if wanted != x.tray_asked {
+        x.tray_asked = wanted
+        x.tray_menu = ""
+        if wanted { s.app.tray = s4ts.system.Desk.tray_show(s4ts.look.Glyph.Plate.pixels(36), 36) } else {
+            s4ts.system.Desk.tray_hide()
+            s.app.tray = false
+        }
+    }
+    if !s.app.tray { return }
+    let entries = s.app.tray_entries()
+    let tip = if s.app.working && !s.app.doing.is_empty() { "S4TS: ${s.app.doing}" } else { "S4TS" }
+    let all = "$entries\n$tip"
+    if all == x.tray_menu { return }
+    x.tray_menu = all
+    s4ts.system.Desk.tray_menu(entries, tip)
+}
+
+// Wishes
+
+priv fn Stage.grant(mut s: Stage, mut x: Around, mut r: ui.app.Runner<Win, Msg>, move wish: Wish) needs { Reach, s4ts.system.Desk, ui.WindowHost, ui.desktop.Host } {
+    match wish {
+        .Focus { field } => x.aims.push(.{ what: .Focus { id: if field is .Some(f) { s.app.field_id(f) } else { ui.Id.none() } }, after: if field is .Some(_) { 1 } else { 0 } })
+        .Row { at } => x.aims.push(.{ what: .Focus { id: s.app.voice_row_id(at) }, after: 2 })
+        .Foot => x.aims.push(.{ what: .Focus { id: foot_id() }, after: 0 })
+        .Scroll { to } => x.aims.push(.{ what: .Scroll { to }, after: 1 })
+        .Reveal { row } => x.aims.push(.{ what: .Reveal { row }, after: 1 })
+        .Raise => {
+            s.app.shown = true
+            if x.quiet { let _ = s4ts.system.Desk.window_quiet(s.app.host) } else { s4ts.system.Desk.window_show(s.app.host) }
+        }
+        .Hide => s.app.shown = false
+        .Drag => s4ts.system.Desk.window_drag(s.app.host)
+        .Paste { field } => {
+            let text: Option<str> = .None
+            let _ = r.with_window(.Main) { mut w => text = w.clipboard_read() }
+            if text is .Some(t) { s.app.type_in(field, t) }
+        }
+        .Browse { old_settings } => {
+            let title = if old_settings { "Import S4TS 1 settings" } else { "Use a recording" }
+            let kinds: Vec<str> = if old_settings { ["txt"] } else { ["wav", "mp3"] }
+            if s4ts.system.Desk.choose_file(title, "", std.text.join(kinds, " ")) { s.choosing = .Some(.Browse { old_settings }) } else {
+                let found = ui.desktop.open_files(.{ title: .Some(title), allowed_extensions: kinds }) ?? .None
+                s.after_dialog(mut r)
+                if found is .Some(paths) && !paths.is_empty() { s.chose(.Browse { old_settings }, paths[0].clone()) }
+            }
+        }
+        .SaveAs { audio, suffix } => {
+            let name = "speech.$suffix"
+            let wish = Wish.SaveAs { audio, suffix: suffix.clone() }
+            if s4ts.system.Desk.choose_file("Save audio", name, suffix) { s.choosing = .Some(move wish) } else {
+                let path = ui.desktop.save_file(.{ title: .Some("Save audio"), default_name: .Some(name), allowed_extensions: [suffix.clone()] }) ?? .None
+                s.after_dialog(mut r)
+                if path is .Some(p) { s.chose(wish, p) }
+            }
+        }
+        .Visit { url } => if !s4ts.system.Desk.open_url(url) && (try ui.desktop.open_url(url)).is_err() { s.app.tell("Could not open your browser. The address is $url", true) }
+        .Bind { chord } => {
+            if chord is .Some(c) {
+                let code = s4ts.system.Desk.shortcut_start(c.key, c.modifiers)
+                if code != 0 { s.app.binding_failed(shortcut_trouble(code, c.key)) }
+            } else { s4ts.system.Desk.shortcut_stop() }
+        }
+        .WatchKeys { on } => { let _ = s4ts.system.Desk.keys_watch(on) }
+        .Allow { paste } => {
+            let allowed = if paste { s4ts.system.Desk.allow_paste() } else { s4ts.system.Desk.allow_shortcut() }
+            s.app.note(if allowed { "Access is allowed." } else if paste { s4ts.work.PASTE_NOT_ALLOWED } else { shortcut_trouble(1, "") }, false)
+            if !paste && s.app.integrations { s.app.bind() }
+        }
+        .Note { title, text } => { let _ = s4ts.system.Desk.tray_say(title, text) }
+        .Leave => {
+            let place: [i32; 4] = [0; 4]
+            let how = s4ts.system.Desk.window_place(s.app.host, mut place)
+            if how != 0 { s4ts.store.write_note(s.app.root(), "window.json", write_place(.{ left: place[0], top: place[1], width: place[2], height: place[3] }, how == 2)) }
+            s4ts.system.Desk.shortcut_stop()
+            s4ts.system.Desk.tray_hide()
+            x.left = true
+        }
+    }
+}
+
+/// A file was chosen in the dialog that a wish opened.
+priv fn Stage.chose(mut s: Stage, wish: Wish, path: str) needs { Reach } {
+    match wish {
+        .Browse { old_settings } => if old_settings { s.app.import_old(path) } else { s.app.opened(path) }
+        .SaveAs { audio, suffix } => s.app.save_sound_to(audio, suffix, path)
+        _ => {}
+    }
+}
+
+/// Deal with what happened while a dialog was open. What was pressed then wasn't meant for S4TS.
+priv fn Stage.after_dialog(mut s: Stage, mut r: ui.app.Runner<Win, Msg>) needs { Reach, s4ts.system.Desk, ui.WindowHost } {
+    loop {
+        let event = s4ts.system.Desk.next_event()
+        if event == 0 { return }
+        if event & 0xFFFFFFFF is 4 | 5 | 7 { s.happened(mut r, event) }
+    }
+}

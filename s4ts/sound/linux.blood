@@ -1,0 +1,103 @@
+namespace s4ts.sound
+
+const SINK: str = "s4ts_cable"
+const SOURCE: str = "s4ts_microphone"
+const NO_ANSWER: str = "The sound service didn't answer. Try again in a moment."
+
+/// Whether this is the cable that S4TS creates. It is gone after a restart.
+pub fn is_own(id: str) -> bool { std.os.target() is .Linux && !id.is_empty() && device_name(id) == OWN }
+
+/// Ask the sound service of Linux.
+priv fn pactl(args: Vec<str>) -> str needs { std.sys.Process } fails { s4ts.core.Trouble } {
+    let ask = std.sys.command("env")
+    // Untranslated.
+    for arg in ["LC_ALL=C.UTF-8", "LANGUAGE=", "pactl"] { std.sys.arg(mut ask, arg) }
+    for arg in args { std.sys.arg(mut ask, arg) }
+    ask.timeout_ns = 5000000000
+    let out = std.sys.Process.run_status(ask) catch { _ => fail trouble(NO_ANSWER) }
+    if out.timed_out { fail trouble(NO_ANSWER) }
+    match out.status {
+        .Code { code: 0 } => out.stdout.clone()
+        .Code { code: 127 } => fail trouble("S4TS needs pactl for this. Install the package pulseaudio-utils (on Arch Linux: libpulse), then try again.")
+        _ => {
+            let reason = out.stderr.trim().split("\n")[0].clone()
+            if reason.is_empty() { reason = "no reason given" }
+            fail trouble("The sound service didn't do what S4TS asked ($reason). S4TS needs PulseAudio, or PipeWire with pipewire-pulse.")
+        }
+    }
+}
+
+priv fn exists(kind: str, name: str) -> bool needs { std.sys.Process } fails { s4ts.core.Trouble } {
+    for line in pactl(["list", "short", kind.clone()])?.split("\n") {
+        let parts = line.split("\t")
+        if parts.len() > 1 && parts[1] == name { return true }
+    }
+    false
+}
+
+/// PipeWire may answer before the new device is there.
+priv fn wait_for(kind: str, name: str) needs { std.sys.Clock, std.sys.Process } fails { s4ts.core.Trouble } {
+    let until = std.sys.Clock.now() + 3000000000
+    while !exists(kind, name)? {
+        if std.sys.Clock.now() > until { fail trouble("The sound service didn't create the cable. Try again.") }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// Both sound services need exactly these quotes to keep the space.
+priv fn named(kind: str, name: str) -> str { "${kind}_properties=\"device.description='$name'\"" }
+
+/// Create S4TS's cable on Linux, or whichever half of it is missing. It lasts until the sound
+/// service stops. Two at once would create two cables.
+pub fn create_cable() needs { std.sys.Clock, std.sys.Process } fails { s4ts.core.Trouble } {
+    if !exists("sinks", SINK)? {
+        let _ = pactl(["load-module", "module-null-sink", "sink_name=$SINK", named("sink", OWN)])?
+        wait_for("sinks", SINK)?
+    }
+    if exists("sources", SOURCE)? { return }
+    try {
+        let _ = pactl(["load-module", "module-remap-source", "master=$SINK.monitor", "source_name=$SOURCE", named("source", OWN_MICROPHONE)])?
+        wait_for("sources", SOURCE)?
+    } catch {
+        s4ts.core.Trouble { message } => {
+            // Without its far end, it would only look like a cable.
+            remove_cable()
+            fail trouble(message)
+        }
+    }
+}
+
+priv fn remove_cable() needs { std.sys.Process } {
+    let modules = pactl(["list", "short", "modules"]) catch { _ => return }
+    for line in modules.split("\n") {
+        if line.contains("_name=$SINK") || line.contains("_name=$SOURCE") {
+            // One may have taken the other with it.
+            let _ = try pactl(["unload-module", line.split("\t")[0].clone()])
+        }
+    }
+}
+
+/// The names of the null sinks that someone loaded, from the list of all sinks.
+fn null_sinks(list: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for block in list.split("\nSink #") {
+        // Effects on PipeWire are null sinks too, but nobody loaded those as a module.
+        let null = block.contains("Driver: module-null-sink.c") || (block.contains("support.null-audio-sink") && block.contains("pulse.module.id"))
+        if !null { continue }
+        for line in block.split("\n") {
+            let name = line.strip_prefix("\tName: ") ?? continue
+            // This one stands in while there are no speakers.
+            if name != "auto_null" && name != SINK { result.push(name) }
+        }
+    }
+    result
+}
+
+/// Their names can be anything, so they get a mark that makes them known as cables.
+priv fn mark_null_sinks(mut found: Vec<s4ts.system.Found>) needs { std.sys.Process } {
+    let nulls = null_sinks(pactl(["list", "sinks"]) catch { _ => return })
+    for one in mut found {
+        let sink = std.text.from_utf8_lossy(std.text.from_hex(one.address) catch { _ => continue })
+        if nulls.contains(sink) { one.name.push(NULL_SINK) }
+    }
+}

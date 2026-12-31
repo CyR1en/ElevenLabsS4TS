@@ -1,0 +1,160 @@
+namespace s4ts.store
+
+fn problem(root: str, settings: s4ts.core.Settings) -> str needs { std.sys.Fs } {
+    try { save_settings(root, settings)?; "" } catch { s4ts.core.Trouble { message } => message }
+}
+
+test "settings are read as they were written" {
+    provide { std.sys.MemFs } {
+        assert read_settings("/c/settings.json")? == s4ts.core.Settings {}
+        let settings = s4ts.core.Settings { voice_name: "Zoë 声", history_days: 7, vocabulary: ["Blood"] }
+        save_settings("/c", s4ts.core.Settings {})?
+        save_settings("/c", settings)?
+        let loaded = load_settings("/c")
+        assert loaded.settings == settings && loaded.problem.is_empty()
+        assert std.sys.Fs.read_text("/c/settings.json")?.contains("Zoë 声")
+        assert std.sys.Fs.list("/c")?.len() == 1
+    }
+}
+
+test "settings of S4TS 2 still work" {
+    provide { std.sys.MemFs } {
+        let old = r#"{"recognizer": "whisper", "whisper_model": "large-v3", "whisper_device": "mps", "voice_name": "Sarah - Calm", "voice_id": "abc", "replacements": [{"phrase": "a", "replacement": "b"}], "volume": 1, "stability": 0.5, "input_id": "[\"Core Audio\", \"Mic\"]", "something_new": [1, {"a": null}]}"#
+        std.sys.Fs.make_dir_all("/c")?
+        std.sys.Fs.write("/c/settings.json", std.bytes.of_str(old))?
+        let settings = read_settings("/c/settings.json")?
+        assert settings.whisper_model == "large-v3" && settings.input_id == "[\"Core Audio\", \"Mic\"]" && settings.volume == 1.0
+    }
+}
+
+test "damaged settings are reported and kept" {
+    for content in ["", "{oops", "[1]", "null", r#"{"speed": 9}"#, r#"{"speak": "yes"}"#] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/c")?
+            for n in 1u64..3 {
+                std.sys.Fs.write("/c/settings.json", std.bytes.of_str(content))?
+                let loaded = load_settings("/c")
+                assert !loaded.settings.speak && loaded.problem.contains("Your old settings are kept.")
+                assert std.sys.Fs.read_text("/c/settings.json")? == content
+                save_settings("/c", s4ts.core.Settings { history_days: 7 })?
+                assert read_settings("/c/settings.json")?.history_days == 7
+                assert std.sys.Fs.read_text("/c/settings.corrupt-$n.json")? == content
+            }
+        }
+    }
+}
+
+test "what can't be read isn't replaced" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/c/settings.json")?
+        assert load_settings("/c").problem.contains("Could not read settings from /c/settings.json")
+        assert problem("/c", s4ts.core.Settings {}).contains("Could not save settings to /c/settings.json")
+        assert std.sys.Fs.list("/c")?.len() == 1
+    }
+}
+
+test "keys stay in the system's store" {
+    provide { s4ts.trial.Vault } {
+        assert read_key(.ElevenLabs, "").kept is .Nowhere
+        let (key, done) = write_key(.ElevenLabs, " abc= \n", "")
+        assert done && key.value == "abc=" && key.kept is .System
+        assert read_key(.ElevenLabs, "").value == "abc=" && read_key(.SixtyDb, "").value.is_empty()
+        s4ts.trial.Locker.lock(true)
+        let (key, done) = write_key(.ElevenLabs, "new", "")
+        assert !done && key.value == "new" && key.kept is .Memory
+        let (key, done) = write_key(.ElevenLabs, "", "")
+        assert !done && key.value.is_empty()
+        s4ts.trial.Locker.lock(false)
+        let (key, done) = write_key(.ElevenLabs, "", "")
+        assert done && key.kept is .Nowhere && s4ts.trial.Locker.held().is_empty()
+    }
+}
+
+test "a key in the environment comes first" {
+    provide { s4ts.trial.Vault, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("SIXTYDB_API_KEY", " env ")
+        let outside = environment_key(.SixtyDb)
+        assert outside == "env" && environment_key(.ElevenLabs).is_empty()
+        let _ = write_key(.SixtyDb, "typed", outside)
+        assert read_key(.SixtyDb, outside).value == "env" && read_key(.SixtyDb, outside).kept is .Environment
+        let (key, done) = write_key(.SixtyDb, "", outside)
+        assert done && key.value == "env"
+    }
+}
+
+test "the settings of S4TS 1 can be imported" {
+    let text = "API_KEY = abc=def==\nVoice = Zoë = Calm\nInput = Mic\nOutput = Speakers\nT_Mode = True\nProvider = elevenlabs\nSixtyDB_API_KEY = replace this with your 60db API key\nSixtyDB_Voice_ID = id-1\n"
+    assert parse_legacy(text) == Legacy {
+        provider: .Some("elevenlabs")
+        sixtydb_voice: .Some("id-1")
+        voice: .Some("Zoë = Calm")
+        speak: .Some(false)
+        elevenlabs_key: "abc=def=="
+    }
+    let s = parse_legacy(text).apply(s4ts.core.Settings { history_days: 7 })
+    assert s.voice_name == "Zoë = Calm" && s.voice_id.is_empty() && !s.speak && s.history_days == 7
+
+    assert parse_legacy("\u{feff}API_KEY = replace this with your eleven labs API key\r\nVoice = id-1\r\nT_Mode = 0\r\nProvider = SixtyDB\r\nSixtyDB_API_KEY = k\r\nSixtyDB_Voice_ID = id-1\r\n") == Legacy {
+        provider: .Some("sixtydb")
+        sixtydb_voice: .Some("id-1")
+        speak: .Some(true)
+        sixtydb_key: "k"
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/config.txt", [86, 111, 105, 99, 101, 32, 61, 32, 90, 111, 0xEB, 10, 110, 111, 10])?
+        assert read_legacy("/config.txt")? == Legacy { voice: .Some("Zoë") }
+        assert (try read_legacy("/missing.txt")).is_err()
+    }
+}
+
+fn line(at: u64, text: str) -> s4ts.core.Entry { .{ at, text: text.clone() } }
+const DAY: u64 = 86400
+
+test "history is only written if it is to be kept" {
+    provide { std.sys.MemFs } {
+        let now = 100 * DAY
+        let history = s4ts.core.History {}
+        history.record(line(now, "one"))
+        let log = Log.new("/c", 0)
+        log.save(history)?
+        assert !std.sys.Fs.exists("/c/history.json")?
+        log.keep(mut history, 7, now)?
+        assert std.sys.Fs.exists("/c/history.json")?
+
+        let next = s4ts.core.History {}
+        let again = Log.new("/c", 7)
+        again.load(mut next, now + DAY)?
+        assert next.entries.len() == 1 && next.entries[0].id == 1
+        next.record(line(now + DAY, "two"))
+        again.save(next)?
+        assert again.expiring(next, 1, now + DAY) == .Some(1) && again.expiring(next, 0, now) == .Some(2)
+        again.keep(mut next, 0, now)?
+        assert !std.sys.Fs.exists("/c/history.json")? && next.entries.len() == 2
+    }
+}
+
+test "saved history is never replaced unread" {
+    provide { std.sys.MemFs } {
+        let now = 100 * DAY
+        std.sys.Fs.make_dir_all("/c")?
+        std.sys.Fs.write("/c/history.json", std.bytes.of_str("{oops"))?
+        let history = s4ts.core.History {}
+        history.record(line(now, "one"))
+        let log = Log.new("/c", 7)
+        assert (try log.load(mut history, now)).is_err()
+        log.save(history)?
+        assert std.sys.Fs.read_text("/c/history.json")? == "{oops"
+        assert log.expiring(history, 30, now) == .Some(0) && log.expiring(history, 0, now) == .None
+        log.clear()?
+        log.save(history)?
+        assert std.sys.Fs.read_text("/c/history.json")?.contains("one")
+
+        // From a time when it was kept.
+        let off = Log.new("/c", 0)
+        let fresh = s4ts.core.History {}
+        assert (try off.load(mut fresh, now)).is_err()
+        assert off.expiring(fresh, 1, now + 3 * DAY) == .Some(1)
+        off.keep(mut fresh, 7, now)?
+        assert fresh.entries.len() == 1
+    }
+}

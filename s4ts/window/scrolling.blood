@@ -1,0 +1,28 @@
+namespace s4ts.window
+
+/// How far a list is scrolled, as the window saw it last.
+@derive(Copy, Eq)
+pub struct Bar {
+    pub y: f32 = 0.0
+    /// The height that is seen, and how far it can go.
+    pub height: f32 = 0.0
+    pub most: f32 = 0.0
+}
+
+/// A page or a list that scrolls, with a thin bar at its right.
+fn scrolling(mut v: ui.View<Msg>, a: App, art: Art, key: str, bar: Bar, body: |mut ui.View<Msg>| -> ()) {
+    v.stack("around $key", .{ w: .Fill, h: .Fill }) { mut v =>
+        v.scroll(key, .{ w: .Fill, h: .Fill }) { mut v => body(mut v) }
+        if bar.most > 0.5 && bar.height > 0.0 {
+            let long = std.f32.max(28.0, bar.height * bar.height / (bar.height + bar.most))
+            let at = (bar.height - long) * ui.clamp01(bar.y / bar.most)
+            v.row("bar", .{ w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                v.col("track", .{ w: .Fixed { pt: 7.0 }, h: .Fill }) { mut v =>
+                    v.spacer("above", .Fill, .Fixed { pt: at })
+                    v.rect("thumb", .{ w: .Fixed { pt: 4.0 }, h: .Fixed { pt: long }, style: v.style(.{ bg: .Some(s4ts.look.ink(art.look.rim)), radius: 2.0 }) })
+                }
+            }
+            v.decorative()
+        }
+    }
+}

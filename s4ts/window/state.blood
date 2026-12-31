@@ -1,0 +1,349 @@
+namespace s4ts.window
+
+@derive(Copy, Eq)
+pub enum Page { History, Voices, Settings }
+
+@derive(Copy, Eq)
+pub enum Section { Voice, Calls, Shortcut, Recognition, Text }
+
+/// Everything that takes text.
+@derive(Copy, Eq)
+pub enum Field { Lines, Past, Search, Connect, Sixty, ElevenKey, SixtyKey, HexModel, Language, Vocabulary, Rules, Bind }
+
+/// What a menu belongs to.
+@derive(Copy, Eq)
+pub enum MenuOf { Devices, Past, Line { id: u64 }, Values { choice: Choice } }
+
+/// What a line in a menu is.
+@derive(Copy, Eq)
+pub enum ItemKind { Act, Chosen, Heading, Rule }
+
+pub struct Item {
+    pub title: str = ""
+    pub kind: ItemKind = .Act
+    pub enabled: bool = true
+    pub does: Msg = .Nothing
+}
+
+pub struct Menu {
+    pub of: MenuOf
+    pub items: Vec<Item>
+    /// The control that opened it, and where that is, once the window has looked.
+    pub from: ui.Id
+    pub at: ui.Rect = ui.Rect.zero()
+    /// The item that Enter would choose, or the number of items.
+    pub on: u64
+}
+
+/// Something to ask before anything is lost.
+pub struct Question {
+    pub title: str
+    pub text: str
+    pub action: str
+    pub does: Msg
+    /// Whether Enter would do it. Tab changes that.
+    pub on: bool = false
+}
+
+/// What a click, a key or a timer means.
+pub enum Msg {
+    Nothing
+    /// Something from outside of the window: a job, a timer or a system.
+    Woken
+    Frame
+    Blink
+    Resized { width: f32, height: f32, focused: bool }
+    /// A part of the glass was pressed.
+    Grab
+
+    Show { page: Page }
+    Settings { section: Section }
+    Preferences
+    Escape
+    Close
+    /// The button in the title bar was pressed.
+    Closed
+    Quit
+
+    // The talk key and what is around it
+    Press
+    Release
+    Toggle
+    Cancel
+    TryAgain
+    /// The link under the advice.
+    Follow
+
+    // Text
+    Focused { field: Field, on: bool }
+    Key { field: Field, key: ui.KeyIn, mods: ui.Mods }
+    Text { field: Field, text: str }
+    Composing { field: Field, text: str }
+    Point { field: Field, x: f32, y: f32, clicks: u32, extend: bool }
+    Dropped
+    Clear { field: Field }
+    SayIt
+    Open
+
+    // Menus and questions
+    Unfold { of: MenuOf, from: ui.Id }
+    Fold
+    Choose { index: u64 }
+    Hover { index: u64 }
+    Step { down: bool }
+    Pick
+    Answer { yes: bool }
+    Other
+
+    // History, where a line is known by its number
+    Listen { id: u64 }
+    Copy { id: u64 }
+    Reuse { id: u64 }
+    Save { id: u64 }
+    Delete { id: u64 }
+    Unshorten { id: u64 }
+    ClearPast
+    PastCleared
+
+    // Voices
+    UseVoice { id: str }
+    Sample { id: str }
+    Reload
+    Connect
+    SaveAnyway
+    KeepKey
+    ChangeKey
+    GetKey
+    UseSixty
+    TextOnly { on: bool }
+    /// Up or down the list of voices, from the search and from a voice.
+    Along { by: i64 }
+    Roam { to: i64 }
+    /// Out of the list, to what is below or above it.
+    Beyond { down: bool }
+
+    // Settings
+    Set { choice: Choice, value: str }
+    SetHistory { days: str }
+    Slide { amount: Amount, value: f64 }
+    Slid
+    Turn { what: Turned, on: bool }
+    Device { input: bool, id: str }
+    RemoveKey { service: s4ts.store.Service }
+    KeyRemoved { service: s4ts.store.Service }
+    Download
+    Allow { paste: bool }
+    Cable
+    UseCable
+    MySpeakers
+    Import
+    /// Write a sound over the file with that name.
+    Replace
+}
+
+/// What needs the program around the window. The loop does it, so that tests can do without.
+pub enum Wish {
+    Focus { field: Option<Field> }
+    Raise
+    Hide
+    Leave
+    Drag
+    Paste { field: Field }
+    /// Choose a recording, or the settings of S4TS 1.
+    Browse { old_settings: bool }
+    SaveAs { audio: Vec<u8>, suffix: str }
+    Visit { url: str }
+    /// Listen for the shortcut in every app, or stop with none.
+    Bind { chord: Option<s4ts.core.Chord> }
+    WatchKeys { on: bool }
+    Allow { paste: bool }
+    /// A note from the tray.
+    Note { title: str, text: str }
+    /// Scroll history to its newest line, or so many points down.
+    Scroll { to: Option<f32> }
+    /// Scroll the voices until this row is seen.
+    Reveal { row: u64 }
+    /// Give this voice the keys, or the switch below the list.
+    Row { at: u64 }
+    Foot
+}
+
+/// The fields and what is in them.
+pub struct Fields {
+    pub lines: Writing
+    pub past: Writing
+    pub search: Writing
+    pub connect: Writing
+    pub sixty: Writing
+    pub eleven_key: Writing
+    pub sixty_key: Writing
+    pub hex_model: Writing
+    pub language: Writing
+    pub vocabulary: Writing
+    pub rules: Writing
+}
+
+priv fn Fields.new() -> Fields {
+    Fields {
+        lines: Writing.new(15.0, 5, false)
+        past: Writing.new(14.0, 1, false)
+        search: Writing.new(14.0, 1, false)
+        connect: Writing.new(14.0, 1, true)
+        sixty: Writing.new(14.0, 1, false)
+        eleven_key: Writing.new(14.0, 1, true)
+        sixty_key: Writing.new(14.0, 1, true)
+        hex_model: Writing.new(14.0, 1, false)
+        language: Writing.new(14.0, 1, false)
+        vocabulary: Writing.new(14.0, 3, false)
+        rules: Writing.new(14.0, 3, false)
+    }
+}
+
+/// When to do something, in nanoseconds of the clock. Zero is never.
+pub struct Timers {
+    /// Until a message goes, and until it seems slow.
+    pub fade: u64 = 0
+    pub slow: u64 = 0
+    /// After someone stopped typing in Settings, and to look at what changes by itself.
+    pub typed: u64 = 0
+    pub look: u64 = 0
+    /// The overlay goes, and old lines do.
+    pub overlay: u64 = 0
+    pub expire: u64 = 0
+    /// Until it is worth saying that the keys are not there yet.
+    pub keys: u64 = 0
+    /// Until the note about the control under the pointer.
+    pub tip: u64 = 0
+}
+
+/// The words over other apps.
+pub struct Overlay {
+    pub shown: bool = false
+    pub title: str = ""
+    pub hint: str = ""
+    pub wide: f32 = 300.0
+}
+
+/// A sound that waits for an answer before it replaces a file.
+pub struct Saving { pub audio: Vec<u8>, pub path: str }
+
+/// The program as its window sees it. All of it belongs to the window's thread.
+pub struct App {
+    pub control: s4ts.work.Control
+    pub log: s4ts.store.Log
+    /// The keys in the environment, where the others are kept, and whether these have been read.
+    pub environment: s4ts.work.KeyRing
+    pub eleven_kept: s4ts.store.KeptIn = .Nowhere
+    pub sixty_kept: s4ts.store.KeptIn = .Nowhere
+    pub keys_read: bool = false
+
+    // The looks of the system
+    pub look: s4ts.look.Finish = s4ts.look.BLACK
+    pub still: bool = false
+    /// Whether the desktop shows through the shell.
+    pub clear: bool = false
+    /// Whether S4TS may use the tray and the shortcut. Not in tests.
+    pub integrations: bool = false
+    pub tray: bool = false
+
+    // The window
+    pub host: u64 = 0
+    pub width: f32 = 980.0
+    pub height: f32 = 720.0
+    pub focused: bool = true
+    pub shown: bool = true
+    pub page: Page = .History
+    pub section: Section = .Voice
+    /// The tabs from before, where their mark comes from.
+    pub from_page: Page = .History
+    pub from_section: Section = .Voice
+    pub fields: Fields
+    pub focus: Option<Field> = .None
+    /// The field that a job took the cursor from.
+    pub typing_in: Option<Field> = .None
+    /// The field whose text the pointer selects right now.
+    pub dragged: Option<Field> = .None
+    pub caret: bool = true
+    pub menu: Option<Menu> = .None
+    pub question: Option<Question> = .None
+    pub saving: Option<Saving> = .None
+    /// The control under the pointer, and the note about it.
+    pub pointed: ui.Id = ui.Id.none()
+    pub tip: Option<Tip> = .None
+    pub wishes: Vec<Wish> = []
+    pub timers: Timers = Timers {}
+    pub quitting: bool = false
+
+    // Above the talk key
+    pub message: str = ""
+    pub failed: bool = false
+    /// Nothing has just happened, so there is room for advice.
+    pub advising: bool = true
+    pub shortcut_problem: str = ""
+    /// The voice that S4TS picked. Blank if someone chose one, none if that isn't known.
+    pub picked: Option<str> = .None
+    pub hex: bool = true
+
+    // The job
+    pub doing: str = ""
+    pub wait: str = ""
+    pub started: u64 = 0
+    /// How long it has been listening, for people to read.
+    pub time: str = ""
+    pub origin: s4ts.core.Origin = .Button
+    /// Whether the window shows a job, and whether that is an old line.
+    pub working: bool = false
+    pub replaying: bool = false
+    /// The voice of this job, by the name that history gives it.
+    pub heard: str = ""
+    /// What was in the box when it was sent from there.
+    pub sent: Option<str> = .None
+    pub held: bool = false
+    /// Connected during a job, and saved when that ends.
+    pub new_key: str = ""
+    /// Why the line that just ended is not in the saved history.
+    pub unsaved: str = ""
+    pub over: bool = false
+    pub overlay: Overlay = Overlay {}
+    pub plate: Plate
+    pub small: Plate
+
+    pub past: Past = Past {}
+    pub voices: Voices = Voices {}
+    pub prefs: Prefs
+}
+
+pub fn App.new(shop: s4ts.work.Shop, settings: s4ts.core.Settings, environment: s4ts.work.KeyRing) -> App {
+    App {
+        control: s4ts.work.Control.new(shop, settings, .{})
+        log: s4ts.store.Log.new(shop.places.root, settings.history_days)
+        environment: s4ts.work.KeyRing { elevenlabs: environment.elevenlabs.clone(), sixtydb: environment.sixtydb.clone() }
+        fields: Fields.new()
+        plate: Plate.new(7000)
+        small: Plate.new(1100)
+        prefs: Prefs.new(settings)
+    }
+}
+
+/// What everything in the window may use.
+pub layer Reach = { std.sys.SystemFs, std.sys.Clock.Live, s4ts.system.Native, s4ts.system.Hands.Live, s4ts.system.Keys.Live, Ruler.Live }
+
+pub fn App.settings(a: App) -> s4ts.core.Settings { a.control.session.settings.clone() }
+pub fn App.root(a: App) -> str { a.control.shop.places.root.clone() }
+pub fn App.busy(a: App) -> bool { a.control.busy() }
+pub fn App.listening(a: App) -> bool { a.control.session.phase is .Recording }
+
+/// The key in use for a service, or a blank one.
+pub fn App.key(a: App, service: s4ts.store.Service) -> str {
+    if service is .ElevenLabs { a.control.keys.elevenlabs.clone() } else { a.control.keys.sixtydb.clone() }
+}
+
+pub fn App.kept(a: App, service: s4ts.store.Service) -> s4ts.store.KeptIn { if service is .ElevenLabs { a.eleven_kept } else { a.sixty_kept } }
+
+/// The service that speaks.
+pub fn service_of(s: s4ts.core.Settings) -> s4ts.store.Service { if s.provider == "sixtydb" { .SixtyDb } else { .ElevenLabs } }
+
+pub fn App.wish(mut a: App, move w: Wish) { a.wishes.push(move w) }
+
+/// Do something so many milliseconds from now.
+fn soon(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ms * 1000000 }

@@ -1,0 +1,32 @@
+namespace s4ts.window
+
+const MAIN: Area = Area { left: 0, top: 25, width: 1512, height: 900 }
+const SIDE: Area = Area { left: 1512, top: 0, width: 1920, height: 1080 }
+
+test "a first window is in the middle of the main display" {
+    let at = fit(.None, [MAIN, SIDE])
+    assert at == Area { left: 266, top: 115, width: 980, height: 720 }
+}
+
+test "a window comes back to where it was, if that can be seen" {
+    let was = Area { left: 1700, top: 100, width: 1000, height: 700 }
+    assert fit(.Some(was), [MAIN, SIDE]) == was
+    // The second display is gone.
+    assert fit(.Some(was), [MAIN]) == Area { left: 256, top: 125, width: 1000, height: 700 }
+    // It was partly outside.
+    assert fit(.Some(.{ left: -300, top: 700, width: 1000, height: 700 }), [MAIN]) == Area { left: 0, top: 225, width: 1000, height: 700 }
+}
+
+test "a small display gets a small window, with its top left corner in sight" {
+    let small = Area { left: 0, top: 0, width: 760, height: 380 }
+    assert fit(.None, [small]) == Area { left: 0, top: 0, width: LEAST_WIDTH, height: LEAST_HEIGHT }
+    assert fit(.Some(.{ left: 100, top: 40, width: 2000, height: 1500 }), [MAIN]) == Area { left: 0, top: 25, width: 1512, height: 900 }
+}
+
+test "a place that S4TS 2 saved can be read, and a damaged one is ignored" {
+    assert read_place(r#"{"place": [10, 20, 980, 720], "maximized": true}"#) == Place { area: .Some(.{ left: 10, top: 20, width: 980, height: 720 }), zoomed: true }
+    assert read_place(write_place(MAIN, false)).area == .Some(MAIN)
+    for bad in ["", "{}", "[]", r#"{"place": [1, 2, 3], "maximized": false}"#, r#"{"place": [1, 2, 300000, 4], "maximized": false}"#, r#"{"place": [1, 2, 0, 0], "maximized": false}"#] {
+        assert read_place(bad).area is .None
+    }
+}
