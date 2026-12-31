@@ -310,6 +310,7 @@ pub struct App {
 
     pub past: Past = Past {}
     pub voices: Voices = Voices {}
+    pub credits: Credits = Credits {}
     pub prefs: Prefs
 }
 

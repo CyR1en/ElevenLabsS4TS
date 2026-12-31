@@ -386,6 +386,7 @@ pub fn App.handle(mut a: App, move msg: Msg) needs { Reach } {
 /// The window is in front again. What was installed meanwhile should be noticed.
 priv fn App.returned(mut a: App) needs { Reach } {
     a.look_again()
+    a.look_at_credits()
     if a.lost_cable() { a.check_cable() }
     if !a.busy() && a.control.session.settings.recognizer == "hex" {
         let before = a.hex

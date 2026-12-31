@@ -1,0 +1,109 @@
+namespace s4ts.window
+
+/// How old the number may get while nothing is said here, in nanoseconds. Other apps use the account too.
+const FRESH: u64 = 300000000000
+
+/// What is left of the ElevenLabs account's credits, as far as is known.
+pub struct Credits {
+    /// What ElevenLabs last said.
+    pub now: Option<s4ts.voice.Credits> = .None
+    /// The day on which they reset, for people to read. Blank if that isn't known.
+    pub anew: str = ""
+    /// Why it says no more.
+    pub problem: str = ""
+    /// The key that this belongs to.
+    key: str = ""
+    /// Only the latest request may answer. Zero is none.
+    asking: u64 = 0
+    ticket: u64 = 0
+    /// When it was asked, or zero if the number is out of date.
+    asked: u64 = 0
+    /// Whether the job in progress takes from them.
+    spending: bool = false
+}
+
+/// Whether the main window has a use for them. Text only speaks nothing.
+priv fn App.spends(a: App) -> bool { a.control.session.settings.speak && service_of(a.control.session.settings) is .ElevenLabs && !a.voices.refused }
+
+/// Whether Settings shows them right now.
+priv fn App.shows_credits(a: App) -> bool { a.page is .Settings && a.section is .Voice && a.shown }
+
+/// Ask for the credits if someone can see them, and the number is missing or old.
+fn App.look_at_credits(mut a: App) needs { std.sys.Clock } {
+    let key = a.control.keys.elevenlabs.clone()
+    // What another account has left is no use, nor is an answer about it.
+    if key != a.credits.key { a.credits = Credits { key: key.clone(), ticket: a.credits.ticket, spending: a.credits.spending } }
+    if key.is_empty() || a.credits.asking != 0 || !(a.spends() || a.shows_credits()) { return }
+    // A key without access to them gets it on a web page, so look again in Settings.
+    if s4ts.voice.is_closed(a.credits.problem) && !a.shows_credits() { return }
+    let now = std.sys.Clock.now()
+    if a.credits.asked != 0 && a.credits.problem.is_empty() && now - a.credits.asked < FRESH { return }
+    a.credits.ticket += 1
+    a.credits.asking = a.credits.ticket
+    a.credits.asked = now
+    a.control.jobs.push(.Credits { ticket: a.credits.ticket, key })
+}
+
+fn App.credits_came(mut a: App, ticket: u64, credits: s4ts.voice.Credits, problem: str) needs { s4ts.system.Native } {
+    if ticket != a.credits.asking { return }
+    a.credits.asking = 0
+    a.credits.problem = problem.clone()
+    if problem.is_empty() {
+        a.credits.now = .Some(credits)
+        a.credits.anew = if credits.anew == 0 { "" } else { s4ts.system.take_text(s4ts.system.Native.moment(credits.anew.to_i64(), true)) }
+    } else if s4ts.voice.is_closed(problem) { a.credits.now = .None }
+}
+
+/// A step of a job that ElevenLabs may bill, even if it fails or is cancelled.
+fn App.spend(mut a: App, action: s4ts.core.Action) {
+    let c = a.control.session.settings.clone()
+    if (action is .Synthesize && service_of(c) is .ElevenLabs) || (action is .Transcribe && c.recognizer == "elevenlabs") { a.credits.spending = true }
+}
+
+/// The job is over, so see what it took.
+fn App.spent(mut a: App) needs { std.sys.Clock } {
+    if !a.credits.spending { return }
+    a.credits.spending = false
+    a.credits.asking = 0  // That answer would be from before.
+    a.credits.asked = 0
+    a.look_at_credits()
+}
+
+/// A number as people write it: 12,400.
+fn grouped(n: u64) -> str {
+    let text = "$n"
+    let out = ""
+    for i in 0..text.len() {
+        if i > 0 && (text.len() - i) % 3 == 0 { out.push(",") }
+        out.push(text[i..i + 1])
+    }
+    out
+}
+
+/// The line under the voice, and whether to do something about it soon. Blank if there is nothing to say.
+pub fn App.credits_left(a: App) -> (str, bool) {
+    let c = a.credits.now ?? return ("", false)
+    if !a.spends() || c.limit == 0 { return ("", false) }
+    let left = c.left()
+    if left == 0 { return if c.more { ("Plan credits used up", false) } else { ("No credits left", true) } }
+    let count = "${grouped(left)} ${if left == 1 { "credit" } else { "credits" }} left"
+    // The last tenth of the plan.
+    if !c.more && left < c.limit / 10 { ("Only $count", true) } else { (count, false) }
+}
+
+/// All about them for Settings: the numbers, and what else there is to know.
+pub fn App.credits_told(a: App) -> (str, str) {
+    let c = a.credits.now ?? return if a.credits.problem.is_empty() { ("Checking…", "") } else { ("Not known", a.credits.problem.clone()) }
+    if c.limit == 0 { return ("${grouped(c.used)} used", a.credits.problem.clone()) }
+    let notes: Vec<str> = []
+    if c.left() == 0 && c.more { notes.push("ElevenLabs bills what you use beyond your plan.") }
+    if !a.credits.anew.is_empty() { notes.push("They reset on ${a.credits.anew}.") }
+    notes.push(if a.credits.problem.is_empty() { "Your whole ElevenLabs account shares them." } else { "This may be out of date. ${a.credits.problem}" })
+    ("${grouped(c.left())} of ${grouped(c.limit)} left", std.text.join(notes, " "))
+}
+
+/// The note about the line under the voice.
+fn App.credits_tip(a: App) -> str {
+    let c = a.credits.now ?? return ""
+    "${grouped(c.left())} of ${grouped(c.limit)} ElevenLabs credits left${if a.credits.anew.is_empty() { "" } else { "\nReset: ${a.credits.anew}" }}"
+}

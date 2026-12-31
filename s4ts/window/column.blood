@@ -4,7 +4,7 @@ namespace s4ts.window
 const COLUMN: f32 = 340.0
 
 /// The plate gives way on a short screen, before the words above the key do.
-pub fn App.plate_side(a: App) -> f32 { COLUMN - ui.clamp01((660.0 - a.height) / 232.0) * 232.0 }
+pub fn App.plate_side(a: App) -> f32 { COLUMN - ui.clamp01((660.0 - a.height) / 232.0) * 251.0 }
 
 fn column(mut v: ui.View<Msg>, a: App, art: Art) {
     let look = art.look
@@ -23,10 +23,16 @@ fn column(mut v: ui.View<Msg>, a: App, art: Art) {
                 if changes { chip(mut v, a, art, "change", "Change", "Change voice", .Show { page: .Voices }) }
             }
             // It stays as high without words, as nothing below it may move.
-            v.row("about", .{ w: .Fill, h: .Fixed { pt: 19.0 }, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            v.col("facts", .{ w: .Fill, h: .Fixed { pt: 38.0 }, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
                 let about = if !speaks { "Your words are written down, not spoken." }
                     else if changes && service_of(a.control.session.settings) is .ElevenLabs { a.voice_about() } else { "" }
-                elided(mut v, "words", about, "", 296.0, 13.0, s4ts.look.MEDIUM, look.lit_ink)
+                if !about.is_empty() { v.row("about", .{ w: .Fill, h: .Fixed { pt: 19.0 }, align: .Center }) { mut v => elided(mut v, "words", about, "", 296.0, 13.0, s4ts.look.MEDIUM, look.lit_ink) } }
+                let (credits, low) = if changes { a.credits_left() } else { ("", false) }
+                if !credits.is_empty() {
+                    v.row("credits", .{ w: .Hug, h: .Fixed { pt: 19.0 }, align: .Center }) { mut v => words(mut v, "words", credits, 13.0, if low { s4ts.look.STRONG } else { s4ts.look.MEDIUM }, if low { look.lit_warn } else { look.lit_ink }) }
+                    v.describe_label("$credits. Open Voice in Settings")
+                    v.on_click(.Settings { section: .Voice })
+                }
             }
             v.spacer("gap", .Fill, .Fixed { pt: 10.0 })
             v.col("now", .{ w: .Fill, h: .Fill, justify: .End, gap: 3.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => if a.working { doing(mut v, a, art) } else { resting(mut v, a, art) } }

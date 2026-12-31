@@ -170,6 +170,7 @@ priv fn App.under_way(mut a: App, command: s4ts.core.Command) needs { Reach } {
     a.started = 0
     a.wait = ""
     a.timers.slow = 0
+    a.spend(command.action)
     if command.action is .Transcribe {
         if c.recognizer == "whisper" && !s4ts.ears.model(c.whisper_model).is_here(a.control.shop.places.models) {
             a.wait = "The first time, Whisper has to download. That can take a few minutes."
@@ -227,6 +228,7 @@ priv fn App.over_now(mut a: App, command: s4ts.core.Command, clip: Vec<u8>) need
         if a.page is .Settings && field != .Bind { a.wish(.Focus { field: .Some(field) }) }
     }
     a.settle()
+    a.spent()
 }
 
 /// What came of a job.
@@ -238,6 +240,7 @@ pub fn App.hear(mut a: App, move outcome: s4ts.work.Outcome) needs { Reach } {
     }
     match outcome {
         .Voices { ticket, voices, problem } => a.voices_came(ticket, voices, problem)
+        .Credits { ticket, credits, problem } => a.credits_came(ticket, credits, problem)
         .SampleHere { ticket, audio } => a.sample_came(ticket, audio)
         .SampleOver { ticket, problem } => a.sample_over(ticket, problem)
         .Devices { ticket, inputs, outputs, problem, .. } => a.devices_came(ticket, inputs, outputs, problem)
@@ -256,12 +259,14 @@ fn App.show(mut a: App, page: Page) needs { Reach } {
     let before = a.page
     a.from_page = before
     a.page = page
+    a.tip = .None  // A quick click is over before the note notices it.
     if before is .Voices { a.stop_sample() }
     if before is .Settings { a.close_settings() }
     if page is .Voices { a.load_voices(true) }
     if page is .Settings {
         a.apply(false)
         a.look_again()
+        a.look_at_credits()
     }
     if page is .History && a.past.at_end { a.wish(.Scroll { to: .None }) }
 }
@@ -271,6 +276,7 @@ fn App.raise(mut a: App) needs { Reach } {
     a.shown = true
     a.wish(.Raise)
     a.look_again()
+    a.look_at_credits()
 }
 
 /// The keys in the environment and in the system's store are here.

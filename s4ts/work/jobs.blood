@@ -32,6 +32,7 @@ pub enum Job {
 
     // Of the window. `ticket` tells a late answer from the one it waits for.
     Voices { ticket: u64, key: str, flag: s4ts.system.Flag }
+    Credits { ticket: u64, key: str }
     /// Play a voice's sample, which is `audio` if it was heard before.
     Sample { ticket: u64, address: str, audio: Vec<u8>, volume: f64, flag: s4ts.system.Flag }
     Devices { ticket: u64 }
@@ -51,6 +52,7 @@ pub enum Outcome {
     Synthesized { job: u64, audio: Vec<u8>, problem: str }
     Played { job: u64, problem: str }
     Voices { ticket: u64, voices: Vec<s4ts.voice.Voice>, problem: str }
+    Credits { ticket: u64, credits: s4ts.voice.Credits, problem: str }
     /// The sample has arrived, and plays now.
     SampleHere { ticket: u64, audio: Vec<u8> }
     SampleOver { ticket: u64, problem: str }

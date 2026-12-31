@@ -15,6 +15,7 @@ fn App.tip_of(a: App, id: ui.Id) -> str {
     let under = ui.Id.root().child("all").child("shell").child("column").child("under")
     if id == under.child("keys").child("sound") { return "Microphone: ${a.device(true)}\nPlays on: ${a.device(false)}" }
     if id == under.child("voice").child("change") { return "Choose another voice" }
+    if id == under.child("facts").child("credits") { return a.credits_tip() }
     if id == under.child("now").child("stage").child("cancel") { return "Cancel (Esc)" }
     if id == under.child("now").child("links").child("again") { return "Recognize the last recording again" }
     let page = page_id()

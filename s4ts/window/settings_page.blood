@@ -137,7 +137,17 @@ priv fn voice_section(mut v: ui.View<Msg>, a: App, art: Art, room: f32) {
     let e = a.prefs.edits.clone()
     let eleven = e.provider == "elevenlabs"
     choosing(mut v, a, art, .Provider, room, "")
-    if eleven || e.recognizer == "elevenlabs" { secret(mut v, a, art, .ElevenLabs, .ElevenKey) }
+    if eleven || e.recognizer == "elevenlabs" {
+        secret(mut v, a, art, .ElevenLabs, .ElevenKey)
+        if !a.key(.ElevenLabs).is_empty() && !a.voices.refused {
+            let (count, more) = a.credits_told()
+            setting(mut v, art, "Credits", 30.0) { mut v =>
+                v.row("count", .{ w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center }) { mut v => words(mut v, "words", count, 14.0, s4ts.look.TEXT, art.look.ink) }
+                v.describe_label("Credits: $count")
+                hint(mut v, art, "more", more)
+            }
+        }
+    }
     if !eleven { secret(mut v, a, art, .SixtyDb, .SixtyKey) }
     sliding(mut v, a, art, .Volume, "Volume", "", "", room)
     if !eleven { return }

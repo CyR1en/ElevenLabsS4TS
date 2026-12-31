@@ -18,14 +18,20 @@ const LATE: str = "ElevenLabs took too long to respond. Try again."
 const OFFLINE: str = "The connection to ElevenLabs failed. Check your internet connection."
 const UNEXPECTED: str = "ElevenLabs returned an unexpected response. Try again later."
 
+const NO_ACCOUNT: str = "S4TS can't see your credits with this API key. On elevenlabs.io, open API Keys, edit the key and give it access to User. Speaking works without that."
+
 /// Whether this means that the key itself is no good, whatever it is used for.
 pub fn is_bad_key(message: str) -> bool { message == BAD_KEY }
 
+/// Whether this means that the key may not see the account, which nothing else needs.
+pub fn is_closed(message: str) -> bool { message == NO_ACCOUNT }
+
 /// What a request needs, as the key's page on elevenlabs.io names it.
 @derive(Copy)
-enum Need { Voices, Listening, Speaking }
+enum Need { Voices, Listening, Speaking, Account }
 
 priv fn no_permission(detail: std.json.Value, need: Need) -> str {
+    if need is .Account { return NO_ACCOUNT }
     // The server names the permission in the API's own words.
     let text = said(detail, "message")
     let named = ""
@@ -46,7 +52,7 @@ priv fn no_permission(detail: std.json.Value, need: Need) -> str {
         .Some(.Voices) => ("Voices", "Read")
         .Some(.Listening) => ("Speech to Text", "Access")
         .Some(.Speaking) => ("Text to Speech", "Access")
-        .None => return NO_ACCESS
+        .Some(.Account) | .None => return NO_ACCESS
     }
     "Your ElevenLabs API key has no access to $name. On elevenlabs.io, open API Keys, edit the key and set $name to $access."
 }
@@ -74,7 +80,7 @@ priv fn refusal(answer: s4ts.system.Answer, need: Need) -> str {
     match answer.status {
         401 => BAD_KEY
         402 => NO_CREDITS
-        403 => NO_ACCESS
+        403 => if need is .Account { NO_ACCOUNT } else { NO_ACCESS }
         408 => LATE
         413 => "The request is too large for ElevenLabs."
         429 => "ElevenLabs is busy or your request limit was reached. Wait a moment and try again."
@@ -141,6 +147,38 @@ pub fn list_voices(key: str, flag: s4ts.system.Flag) -> Vec<Voice> needs { s4ts.
         if !more || token.is_empty() || !tokens.insert(token.clone()) { break }
     }
     voices
+}
+
+/// The credits of an account, which everything that uses the account takes from.
+@derive(Copy, Eq)
+pub struct Credits {
+    pub used: u64 = 0
+    /// How many the plan has. Zero if it isn't counted that way.
+    pub limit: u64 = 0
+    /// When they start anew, in seconds since 1970. Zero if that isn't known.
+    pub anew: u64 = 0
+    /// Whether more can be used than the plan has. That is billed.
+    pub more: bool = false
+}
+
+pub fn Credits.left(c: Credits) -> u64 { if c.used < c.limit { c.limit - c.used } else { 0 } }
+
+/// What the account has used. ElevenLabs calls credits characters here.
+pub fn credits(key: str, flag: s4ts.system.Flag) -> Credits needs { s4ts.system.Web } fails { s4ts.core.Trouble } {
+    let body = call(key, .{ url: "$HOST/v1/user/subscription", quiet: 15, total: 20, most: MOST_ANSWER }, .Account, flag)?
+    let account = std.json.Value.parse_bytes(body) catch { _ => fail trouble(UNEXPECTED) }
+    let more = account.get_view("max_credit_limit_extension") is .Some(extra) && (extra.is_str() || (extra.as_u64() ?? 0) > 0)
+    Credits {
+        used: number(account, "character_count") ?? fail trouble(UNEXPECTED)
+        limit: number(account, "character_limit") ?? fail trouble(UNEXPECTED)
+        anew: number(account, "next_character_count_reset_unix") ?? 0
+        more
+    }
+}
+
+priv fn number(from: std.json.Value, name: str) -> Option<u64> {
+    let found = from.get_view(name) ?? return .None
+    found.as_u64()
 }
 
 /// For a value in an address.

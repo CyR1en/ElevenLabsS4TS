@@ -60,6 +60,7 @@ fn pretend(mut a: App) needs { Reach } {
     ])
     a.prefs.inputs = [.{ id: r#"["Core Audio","MacBook Pro Microphone"]"#, label: "MacBook Pro Microphone" }]
     a.hear(.Keys { elevenlabs: .{ value: "made up", kept: .System }, sixtydb: .{} })
+    a.hear(.Credits { ticket: a.credits.ticket, credits: .{ used: 17600, limit: 30000, anew: a.now() + 1300000 }, problem: "" })
     a.voices.loaded = .Some("made up")
     a.voices.key = "made up"
     a.voices.all = sample_voices()

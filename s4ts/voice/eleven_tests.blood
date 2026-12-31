@@ -236,3 +236,39 @@ test "a missing permission is named" {
         provide { s4ts.trial.Script([s4ts.trial.say(401, reply)]) } { assert reason(2).contains(part) && !reason(2).contains(named) }
     }
 }
+
+/// The credits in a reply, or why there are none.
+fn told(reply: s4ts.trial.Turn) -> (Credits, str) {
+    provide { s4ts.trial.Script([reply.clone()]) } { try { (credits(KEY, NEVER)?, "") } catch { s4ts.core.Trouble { message } => (Credits {}, message.clone()) } }
+}
+
+test "the credits of the account are read" {
+    provide { s4ts.trial.Script([s4ts.trial.say(200, r#"{"tier":"creator","character_count":17600,"character_limit":30000,"max_credit_limit_extension":0,"next_character_count_reset_unix":1800000000}"#)]) } {
+        let c = credits(" $KEY\n", NEVER)?
+        assert c == Credits { used: 17600, limit: 30000, anew: 1800000000 } && c.left() == 12400
+        let asked = s4ts.trial.Asked.asked()
+        assert asked.len() == 1 && asked[0].url == "https://api.elevenlabs.io/v1/user/subscription" && asked[0].headers == ["xi-api-key: sk_test"] && asked[0].body.is_empty()
+    }
+    for (rest, more) in [("", false), (r#","max_credit_limit_extension":null"#, false), (r#","max_credit_limit_extension":5000"#, true), (r#","max_credit_limit_extension":"unlimited""#, true)] {
+        let (c, why) = told(s4ts.trial.say(200, "{\"character_count\":40,\"character_limit\":30,\"next_character_count_reset_unix\":null$rest}"))
+        assert why.is_empty() && c == Credits { used: 40, limit: 30, more } && c.left() == 0
+    }
+}
+
+test "a key that can't see the credits is told from a bad one" {
+    for reply in [
+        s4ts.trial.say(401, r#"{"detail":{"status":"missing_permissions","message":"The API key you used is missing the permission user_read to execute this operation."}}"#)
+        s4ts.trial.say(403, "{}")
+    ] {
+        let (_, why) = told(reply)
+        assert is_closed(why) && !is_bad_key(why) && why.contains("access to User")
+    }
+    for (reply, part) in [
+        (s4ts.trial.say(401, "{}"), "rejected the API key"), (s4ts.trial.fall(.Offline), "connection to ElevenLabs failed"), (s4ts.trial.say(503, ""), "having problems")
+        (s4ts.trial.say(200, "[]"), "unexpected response"), (s4ts.trial.say(200, "oops"), "unexpected response"), (s4ts.trial.say(200, r#"{"character_count":"many","character_limit":30}"#), "unexpected response")
+        (s4ts.trial.say(200, r#"{"character_count":-1,"character_limit":30}"#), "unexpected response")
+    ] {
+        let (_, why) = told(reply)
+        assert why.contains(part) && !is_closed(why) && !why.contains(KEY)
+    }
+}

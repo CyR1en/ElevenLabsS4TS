@@ -1,0 +1,131 @@
+namespace s4ts.window
+
+priv fn some(used: u64, limit: u64) -> s4ts.voice.Credits { .{ used, limit, anew: 1800000000 } }
+
+/// ElevenLabs answers the latest question.
+priv fn tells(mut a: App, credits: s4ts.voice.Credits, problem: str) needs { Reach } { a.hear(.Credits { ticket: a.credits.ticket, credits, problem: problem.clone() }) }
+
+/// A typed line, from the box to its end.
+priv fn say_one(mut a: App, problem: str) needs { Reach } {
+    a.type_in(.Lines, "Hi")
+    a.handle(.SayIt)
+    let job = a.control.session.job
+    a.hear(.Synthesized { job, audio: if problem.is_empty() { sound() } else { [] }, problem: problem.clone() })
+    if problem.is_empty() { a.hear(.Played { job, problem: "" }) }
+}
+
+/// Someone used another app for a while.
+priv fn come_back(mut a: App) needs { Reach } {
+    a.handle(.Resized { width: 900.0, height: 700.0, focused: false })
+    a.handle(.Resized { width: 900.0, height: 700.0, focused: true })
+}
+
+test "the credits show once there is a key, and again after each line" {
+    provide { Stand } {
+        let a = opened(known())
+        assert !asked(mut a).contains("credits") && a.credits_left() == ("", false)
+        a.hear(.Keys { elevenlabs: stored("key"), sixtydb: .{} })
+        assert asked(mut a) == "credits 1 key" && a.credits_left() == ("", false) && a.credits_told() == ("Checking…", "")
+        tells(mut a, some(17600, 30000), "")
+        assert a.credits_left() == ("12,400 credits left", false) && a.credits_tip().starts_with("12,400 of 30,000 ElevenLabs credits left\nReset: ")
+        assert a.credits_told().0 == "12,400 of 30,000 left" && a.credits_told().1.contains("They reset on ") && a.credits_told().1.contains("2027")
+        say_one(mut a, "")
+        assert asked(mut a) == "synthesize Hi, play, credits 2 key" && a.credits_left().0 == "12,400 credits left"
+        tells(mut a, some(17602, 30000), "")
+        assert a.credits_left().0 == "12,398 credits left"
+        // The note about them goes with a click.
+        a.pointed = ui.Id.root().child("all").child("shell").child("column").child("under").child("facts").child("credits")
+        a.show_tip()
+        assert a.tip is .Some(_)
+        a.handle(.Settings { section: .Voice })
+        assert a.tip is .None && a.page is .Settings
+        a.show(.History)
+        // Even a line that failed can be billed. One that S4TS still has is free.
+        say_one(mut a, "The connection was lost.")
+        assert asked(mut a) == "synthesize Hi, credits 3 key"
+        tells(mut a, some(17604, 30000), "")
+        a.past.clips.push(.{ id: a.latest(), audio: sound(), voice: "Ada" })
+        a.relist()
+        a.handle(.Listen { id: a.latest() })
+        a.hear(.Played { job: a.control.session.job, problem: "" })
+        assert asked(mut a) == "play"
+    }
+}
+
+test "running low stands out" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        for (credits, text, low) in [
+            (some(27000, 30000), "3,000 credits left", false), (some(27001, 30000), "Only 2,999 credits left", true), (some(29999, 30000), "Only 1 credit left", true)
+            (some(30000, 30000), "No credits left", true), (some(31000, 30000), "No credits left", true), (some(0, 1234567), "1,234,567 credits left", false)
+            (s4ts.voice.Credits { used: 29000, limit: 30000, more: true }, "1,000 credits left", false), (s4ts.voice.Credits { used: 31000, limit: 30000, more: true }, "Plan credits used up", false)
+            (some(500, 0), "", false)
+        ] {
+            a.credits.asking = a.credits.ticket
+            tells(mut a, credits, "")
+            assert a.credits_left() == (text.clone(), low)
+        }
+        assert a.credits_told().0 == "500 used"
+    }
+}
+
+test "text only and 60dB have no use for the credits" {
+    provide { Stand } {
+        let a = ready(s4ts.core.Settings { speak: false, recognizer: "whisper", ..known() }, "key")
+        assert !asked(mut a).contains("credits")
+        a.open_settings(.Voice)
+        assert asked(mut a).contains("credits 1 key")
+        tells(mut a, some(0, 30000), "")
+        assert a.credits_left() == ("", false) && a.credits_told().0 == "30,000 of 30,000 left"
+        let b = ready(s4ts.core.Settings { provider: "sixtydb", sixtydb_voice_id: "x", recognizer: "whisper", ..known() }, "key")
+        assert !asked(mut b).contains("credits") && b.credits_left() == ("", false)
+    }
+}
+
+test "a key that can't see the credits is only tried again in settings" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        tells(mut a, .{}, s4ts.voice.NO_ACCOUNT)
+        let _ = asked(mut a)
+        assert a.credits_left() == ("", false) && a.credits_told() == ("Not known", s4ts.voice.NO_ACCOUNT) && a.missing(false) is .None && a.status().1 == false
+        say_one(mut a, "")
+        come_back(mut a)
+        assert !asked(mut a).contains("credits")
+        a.open_settings(.Voice)
+        assert asked(mut a).contains("credits 2 key")
+        tells(mut a, some(10, 20), "")
+        assert a.credits_told().0 == "10 of 20 left"
+    }
+}
+
+test "another key has other credits, and late answers don't count" {
+    provide { Stand } {
+        let a = ready(known(), "old")
+        a.set_key(.ElevenLabs, stored("new"))
+        a.refresh(true)
+        assert asked(mut a).contains("credits 2 new")
+        a.hear(.Credits { ticket: 1, credits: some(1, 100), problem: "" })
+        assert a.credits_left() == ("", false)
+        tells(mut a, some(50, 100), "")
+        assert a.credits_left() == ("50 credits left", false)
+        a.remove_key(.ElevenLabs)
+        assert a.credits_left() == ("", false) && !asked(mut a).contains("credits")
+    }
+}
+
+test "an old number is looked up when someone comes back, and stays while there is no connection" {
+    provide { Stand } {
+        let a = ready(known(), "key")
+        tells(mut a, some(50, 100), "")
+        let _ = asked(mut a)
+        come_back(mut a)
+        assert !asked(mut a).contains("credits")
+        std.sys.Clock.Test.advance(std.time.seconds(301))
+        come_back(mut a)
+        assert asked(mut a).contains("credits 2 key")
+        tells(mut a, .{}, "The connection failed.")
+        assert a.credits_left() == ("50 credits left", false) && a.credits_told().1.contains("This may be out of date. The connection failed.")
+        come_back(mut a)
+        assert asked(mut a).contains("credits 3 key")
+    }
+}

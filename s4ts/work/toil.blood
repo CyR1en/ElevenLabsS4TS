@@ -70,6 +70,10 @@ priv fn finish(job: Job, done: std.sync.Channel<Outcome>, shop: Shop, turns: Tur
             let result = try s4ts.voice.list_voices(key, flag)
             .Some(.Voices { ticket, problem: problem_of(result), voices: result.unwrap_or([]) })
         }
+        .Credits { ticket, key } => {
+            let result = try s4ts.voice.credits(key, s4ts.system.NEVER)
+            .Some(.Credits { ticket, problem: problem_of(result), credits: result.unwrap_or(.{}) })
+        }
         .Sample { ticket, address, audio, volume, flag } => {
             let result = try sample(ticket, address, audio, volume, flag, done)
             .Some(.SampleOver { ticket, problem: problem_of(result) })

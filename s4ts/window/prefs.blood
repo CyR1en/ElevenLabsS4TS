@@ -158,6 +158,7 @@ fn App.open_section(mut a: App, section: Section) needs { Reach } {
     a.note("", false)
     a.apply(false)
     a.look_again()
+    a.look_at_credits()
 }
 
 fn App.open_settings(mut a: App, section: Section) needs { Reach } {
@@ -253,6 +254,7 @@ fn App.refresh(mut a: App, quiet: bool) needs { Reach } {
     // A voice ID that is still being typed stays.
     if a.focus != .Some(.Sixty) { a.fields.sixty.set(c.sixtydb_voice_id) }
     if c.speak && service_of(c) is .ElevenLabs && !a.control.keys.elevenlabs.is_empty() && a.unchosen() { a.load_voices(false) }
+    a.look_at_credits()
     a.find_hex()
     a.refigure()
     if !a.busy() && (!quiet || a.advising) { a.tell("", false) }

@@ -48,6 +48,7 @@ priv fn job_name(job: s4ts.work.Job) -> str {
         .Play { .. } => "play"
         .Read { path, .. } => "read $path"
         .Voices { ticket, key, .. } => "voices $ticket $key"
+        .Credits { ticket, key } => "credits $ticket $key"
         .Sample { ticket, address, audio, .. } => "sample $ticket $address ${audio.len()}"
         .Devices { ticket } => "devices $ticket"
         .FetchModel { model, .. } => "fetch $model"

@@ -49,7 +49,7 @@ The voice starts after your words have been recognized and generated, so expect 
 
 ## Around the window
 
-The left side is always there: the voice and the talk key. Select **Change** for another voice. The round button next to the talk key chooses the microphone, and where the voice plays. Drag any empty part of the glass to move the window. It opens where you left it.
+The left side is always there: the voice and the talk key. Select **Change** for another voice. Below its name are the credits your ElevenLabs account has left, which stand out in the last tenth of your plan. Rest the pointer on them to see when they reset. The round button next to the talk key chooses the microphone, and where the voice plays. Drag any empty part of the glass to move the window. It opens where you left it.
 
 The desktop shows through the window on macOS 26 or later, and on Windows 11 22H2 or later. Elsewhere, and if your system is set to show less transparency, the same window is solid. With reduced motion switched on, nothing in it moves by itself.
 
@@ -61,7 +61,7 @@ If a recording can't be recognized, S4TS keeps it until you say or type another 
 
 | Settings | What is there |
 | --- | --- |
-| **Voice** | Voice service and key, volume, voice model, delivery, likeness and speed |
+| **Voice** | Voice service and key, ElevenLabs credits, volume, voice model, delivery, likeness and speed |
 | **Calls and games** | The guide above |
 | **Shortcut** | The keys, hold or press to talk, the small display over other apps, and whether S4TS keeps running when closed |
 | **Recognition** | Whisper, an installed [Hex CLI](https://github.com/anomalyco/hex/blob/dev/docs/cli.md) or [ElevenLabs Scribe](https://elevenlabs.io/docs/api-reference/speech-to-text/convert), the language, words to listen for and words to always change |
@@ -107,7 +107,7 @@ On Windows, use `python` instead of `python3` and build `build/app/s4ts.exe`.
 
 ## Keys, data and older settings
 
-- ElevenLabs uses [voice search](https://elevenlabs.io/docs/api-reference/voices/search), [text-to-speech](https://elevenlabs.io/docs/api-reference/text-to-speech/convert) and optional Scribe. Voice search requires permission to read voices. Give your key permission for the operations you choose. [60dB](https://docs.60db.ai/api-reference/tts/text-to-speech) is also available for speech with its own key and voice ID.
+- ElevenLabs uses [voice search](https://elevenlabs.io/docs/api-reference/voices/search), [text-to-speech](https://elevenlabs.io/docs/api-reference/text-to-speech/convert) and optional Scribe. Voice search requires permission to read voices. Give your key permission for the operations you choose. To show your credits, S4TS asks for your [subscription](https://elevenlabs.io/docs/api-reference/user/subscription/get) when it starts, after each line, and when you come back to it after five minutes. That generates no speech, but the key needs access to **User**. Without it, only the credits are missing. [60dB](https://docs.60db.ai/api-reference/tts/text-to-speech) is also available for speech with its own key and voice ID.
 - API keys use the native system key store where available. If it cannot save a change, S4TS reports that the change lasts only for this session. The environment variables `ELEVENLABS_API_KEY` and `SIXTYDB_API_KEY` take precedence. Keep keys out of JSON and source control.
 - Whisper processes audio locally after downloading model weights. Hex uses its local CLI with a temporary audio file. Scribe sends your input recording to ElevenLabs. Each synthesis sends the transcript or typed text to the selected voice provider. Cancelling stops subsequent steps, but an already submitted request can still be billed.
 - The app stores `settings.json`, optional `history.json` and a few small notes, such as the window's position, in the user's S4TS configuration folder. These files are plain text. The usual locations are `%LOCALAPPDATA%\S4TS`, `~/Library/Preferences/S4TS` and `~/.config/S4TS`. Choosing **Until I quit** removes the saved history. Audio is never saved with it.
